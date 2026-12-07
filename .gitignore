@@ -1,2 +1,14 @@
-# Created by venv; see https://docs.python.org/3/library/venv.html
-*
+# Ambiente virtuale
+.venv/
+
+# File generati da Python
+__pycache__/
+*.pyc
+
+# Segreti (CLIENT_ID, CLIENT_SECRET, TOKEN)
+.env
+
+# Dati di runtime e file personali di test
+cache/
+debugImages/
+music/

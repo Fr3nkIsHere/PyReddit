@@ -25,11 +25,11 @@
 """
 
 from sys import argv, stdout
-from typing import Self, Final
+from typing import Self, Final, Iterable
 from os import getenv
 from dotenv import load_dotenv
 
-from textual.app import App, ComposeResult
+from textual.app import App, ComposeResult, SystemCommand
 from textual.widgets import Header
 from textual.widgets._header import HeaderClock, HeaderTitle
 from textual.widget import Reactive
@@ -79,6 +79,7 @@ class Main(App):
         # TODO: Widget Check
         #self.imageViewer: ImageViewer = ImageViewer(path="debugImages/Test.bmp")
         
+        #self.postViewer: PostViewer = PostViewer(PostFetcher(self.redditIstance.submission(id="1jni1s3")))
         
         # App Execution
         self.title: str = "PyReddit Alpha 0.5 "
@@ -104,7 +105,10 @@ class Main(App):
         ...
 
     def action_showPost(self: Self) -> None:
-        self.push_screen(PostViewer(PostFetcher(self.redditIstance.submission(id="1jni1s3"))))
+        self.push_screen(PostViewer(PostFetcher(self.redditIstance.submission(id="1o3rv0p"))))
+
+
+
 
     def compose(self: Self) -> ComposeResult:
         log("Header() >>> Loading the Header Widget!")
@@ -115,7 +119,8 @@ class Main(App):
         #yield self.imageViewer
 
         # ! Test of the PostViewer
-        log("Main() >>> Loading the PostViewer Screen!")
+        #log("Main() >>> Loading the PostViewer Screen!")
+        #yield self.postViewer
 
 
 

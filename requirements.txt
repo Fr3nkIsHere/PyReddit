@@ -1,4 +1,6 @@
-rich
-requests
-praw
 textual
+rich
+rich-pixels
+praw
+pillow
+python-dotenv

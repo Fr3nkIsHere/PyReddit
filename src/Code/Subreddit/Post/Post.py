@@ -51,6 +51,7 @@ class PostFetcher():
     
     def __init__(self: Self, post: Submission):
         self.post: Submission = post
+        self.post.add_fetch_param("rtj", "all")
         self.id: str = self.post.id
         self.name: str = self.post.title
         self.url: str = f"https://www.reddit.com{self.post.permalink}"
@@ -58,7 +59,7 @@ class PostFetcher():
         self.author: Redditor = self.post.author
         self.authorFlair: str | None = self.post.author_flair_text
         self.subreddit: Subreddit = self.post.subreddit
-        self.locked: bool = not self.post.locked
+        self.locked: bool = self.post.locked
         self.postFlair: str | None = self.post.link_flair_text
         self.description: str = self.post.selftext
         self.isSpoiler: bool = self.post.spoiler
@@ -75,7 +76,6 @@ class PostFetcher():
 
         # Richiesta GET all'URL dell'immagine
         response = requests.get(self.post.url, stream=True)
-
         # Verifica se la richiesta ha avuto successo
         if response.status_code == 200:
             # Apertura del file in modalità scrittura binaria
@@ -84,6 +84,7 @@ class PostFetcher():
                     file.write(chunk)
             return self.id
         else:
+            print(f"Error: {response.status_code} -> {response.reason}")
             exit()
 
         
@@ -110,26 +111,28 @@ class PostViewer(Screen):
         yield Horizontal(
                 self.imageViewer,
                 Vertical(
-                    Markdown(f"# {self.fetcher.name} [yellow]{'' if self.fetcher.locked else '' }", id="title"),
+                    Markdown(f"# {self.fetcher.name} {'🔒' if self.fetcher.locked else '' }", id="title"),
                     Horizontal(
-                        Static(f"{self.fetcher.postFlair}"),
+                        Static(f"📌 {self.fetcher.postFlair}", id="postFlair") if self.fetcher.postFlair else Static("", id="postFlair"),
                         Link("See the original Post!", url=self.fetcher.url, tooltip=self.fetcher.url),
-                        Static(f"u/{self.fetcher.author}\n{self.fetcher.authorFlair}"),
+                        Static(f"u/{self.fetcher.author} • {self.fetcher.authorFlair}" if self.fetcher.authorFlair else f"u/{self.fetcher.author}", id="authorInfo"),
                         id="info"
                     ),
                     Horizontal(
-                        Static(f"  {self.fetcher.upvotes} "),
-                        #Link("See the original Post!", url=self.fetcher.url, tooltip=self.fetcher.url),
-                        #Static(f"u/{self.fetcher}\n{self.fetcher.authorFlair}"),
+                        Static(f"⬆ {self.fetcher.upvotes} ⬇"),
                         id="data"
                     ),
-                    Markdown(f"## {self.fetcher.description}", id="desc") if self.fetcher.description != '' else Static(id="desc"),
-                    CommentViewer(commentRoot=self.fetcher.commentRoot, id="comments"),
+                    Vertical(
+                        Markdown(self.fetcher.description, id="descText") if self.fetcher.description else Static("", id="descText"),
+                        id="desc"
+                    ),
+                    CommentViewer(commentRoot=self.fetcher.commentRoot, id="comments", classes="scrollable"),
                     Horizontal(
                         Input(placeholder="Create a Comment", type="text", id="commentCreate"),
                         Button("Send", id="sendButton"),
                         id="sender"
                     ),
-                    
-                )
+                    id="verticalContainer"
+                ),
+                id="mainContainer"
         )

@@ -24,19 +24,42 @@
 *****************************************************************************************
 """
 
+import asyncio
+import gc
+from collections import defaultdict
+from time import time
 from typing import Self, Final
-import textwrap
-from datetime import datetime
-from textual.app import ComposeResult
-from textual.widgets import Static
-from textual.containers import VerticalScroll, Vertical
-from textual.message import Message
-from praw.models.comment_forest import CommentForest
-from rich.text import Text
 
-def _format_time(utc_timestamp: float) -> str:
-    """Converte il timestamp UTC in stringa tipo '2h ago'."""
-    delta: float = datetime.utcnow().timestamp() - utc_timestamp
+from praw.models import Comment, MoreComments
+from praw.models.comment_forest import CommentForest
+from rich.markdown import Markdown
+from rich.text import Text
+from textual import work
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Vertical, VerticalScroll
+from textual.events import Click
+from textual.widget import Widget
+from textual.widgets import Static
+
+
+type Item = Comment | MoreComments
+type ByParent = defaultdict[str, list[Item]]
+
+NAVIGATE: Final[Binding.Group] = Binding.Group("Navigate", compact=True)      # nel Footer: "↑↓ Navigate"
+FOLD: Final[Binding.Group] = Binding.Group("Close / Open", compact=True)     # nel Footer: "←→ Close / Open"
+
+
+def _formatTime(utcTimestamp: float) -> str:
+    """
+        Converts a UTC timestamp to a time like '2h ago'.
+
+        Args:
+            @utcTimestamp: float -> The time (UNIX, UTC)
+        Return:
+            str -> How long ago
+    """
+    delta: float = time() - utcTimestamp
     hours: int = int(delta // 3600)
     if hours < 1:
         return f"{int(delta // 60)}m ago"
@@ -44,267 +67,364 @@ def _format_time(utc_timestamp: float) -> str:
         return f"{hours}h ago"
     return f"{hours // 24}d ago"
 
-class CommentBlock(Static):
-    """Singolo commento, con indentazione per depth e wrap testo."""
-    
-    DEFAULT_CSS: Final[str] = """
-    CommentBlock {
-        height: auto;
-        layout: vertical;
-    }
-    
-    CommentBlock:hover {
-        background: $boost;
-    }
-    
-    CommentBlock .comment-header {
-        height: auto;
-    }
-    
-    CommentBlock .comment-body {
-        height: auto;
-    }
-    
-    CommentBlock .comment-footer {
-        height: auto;
-        padding: 0 0 0 4;
-    }
-    
-    CommentBlock .copy-link-btn {
-        width: auto;
-        min-width: 15;
-        height: 1;
-        padding: 0 1;
-    }
-    """
-    
-    class Toggled(Message):
-        """Message sent when comment is toggled."""
-        def __init__(self: Self, comment_block: CommentBlock) -> None:
-            self.comment_block: str = comment_block
-            super().__init__()
-    
-    def __init__(self: Self, author: str, body: str, depth: int = 0, time_utc: float | None = None, comment_id: str | None = None, score: int = 0):
-        super().__init__()
-        self.author: str = author
-        self.body: str = body
-        self.depth: int = depth
-        self.time_utc: float | None = time_utc
-        self.comment_id: str = comment_id or f"{author}_{depth}"
-        self.collapsed: bool = False
-        self.has_replies: bool = False
-        self.score: int = score
-        self._header_widget: Static | None = None
-        self._body_widget: Static | None = None
-        self._footer_widget: Horizontal | None = None
-        
-    def set_has_replies(self, has_replies: bool) -> None:
-        """Set whether this comment has replies."""
-        self.has_replies: bool = has_replies
-        self.refresh()
 
-    def render(self: Self) -> Text:
-        """Return a Rich Text object with proper indentation."""
-        base_indent: str = "  " * self.depth  # 2 spaces per depth level
-        text_indent: str = base_indent + "    "  # Extra 4 spaces for the comment text
-        
-        # Create the collapse indicator - more visible symbols
-        if self.has_replies:
-            collapse_indicator: str = "▼ " if not self.collapsed else "▶ "
-        else:
-            collapse_indicator: str = "• "
-        
-        # Create header with Rich Text for better control
-        text: Text = Text()
-        text.append(base_indent)
-        
-        # Add colored indicator
-        if self.has_replies:
-            if not self.collapsed:
-                text.append("▼ ", style="bold cyan")
-            else:
-                text.append("▶ ", style="bold cyan")
-        else:
-            text.append("• ", style="dim")
-        
-        # Add author
-        text.append(self.author, style="bold")
-        
-        # Add timestamp
-        time_str: str = _format_time(self.time_utc) if self.time_utc else ''
-        if time_str:
-            text.append(f" • {time_str}", style="dim")
-        
-        text.append("\n")
-        
-        # If collapsed, show only header
-        if self.collapsed:
-            return text
-        
-        # Wrap the body text with proper indentation
-        max_width: int = max(40, 76 - self.depth * 2)  # Adjust width based on depth
-        
-        # Split body into lines and wrap each
-        lines: list[str] = self.body.split('\n')
-        wrapped_lines: list[str] = []
-        for line in lines:
-            if line.strip():  # Non-empty line
-                wrapped: str = textwrap.fill(
-                    line,
-                    width=max_width,
-                    initial_indent='',
-                    subsequent_indent='',
-                    break_long_words=False,
-                    break_on_hyphens=False
-                )
-                # Add text indentation to each wrapped line
-                for wrapped_line in wrapped.split('\n'):
-                    wrapped_lines.append(text_indent + wrapped_line)
-            else:  # Empty line
-                wrapped_lines.append(text_indent)
-        
-        body_text: str = "\n".join(wrapped_lines) + "\n"
-        
-        # Add body to text
-        text.append(body_text)
-        
-        return text
-    
-    def on_click(self) -> None:
-        """Handle click to toggle collapse state."""
-        if self.has_replies:
-            self.collapsed = not self.collapsed
-            self.post_message(self.Toggled(self))
-            self.refresh()
+def _groupByParent(items: list[Item]) -> ByParent:
+    """
+        Groups comments and MoreComments by parent_id: so the tree can be rebuilt from a flat list.
+
+        Args:
+            @items: list[Item] -> Comments and MoreComments
+        Return:
+            ByParent -> parent_id -> its children, in order
+    """
+    byParent: ByParent = defaultdict(list)
+    for item in items:
+        byParent[item.parent_id].append(item)
+    return byParent
+
+
+def _build(items: list[Item], byParent: ByParent) -> list[Widget]:
+    """
+        One widget per item: CommentTree for the comments, MoreLine for the "load more comments".
+
+        Args:
+            @items: list[Item] -> Comments and MoreComments of the same level
+            @byParent: ByParent -> All the replies, grouped by parent (see _groupByParent)
+        Return:
+            list[Widget] -> The widgets, in order
+    """
+    return [MoreLine(item) if isinstance(item, MoreComments) else CommentTree(item, byParent) for item in items]
 
 
 class CommentTree(Vertical):
-    """Container for a comment and its replies."""
-    
+    """
+        A comment with its replies in a single container: the header is the title of the top border,
+        the vertical line is the left border, inside there are the text and the replies (nested the same way).
+        Fewer widgets per comment = much faster opening of big threads.
+    """
+
     DEFAULT_CSS: Final[str] = """
     CommentTree {
         height: auto;
+        border-top: blank;
+        border-title-align: left;
+        border-left: solid $panel-lighten-2;
+        padding-left: 1;
     }
-    
-    CommentTree > #reply_container {
-        height: auto;
+
+    CommentTree:hover {
+        border-left: solid $accent;
+    }
+
+    CommentTree.-collapsed > * {
+        display: none;
     }
     """
-    
-    def __init__(self, comment_block: CommentBlock, comment_id: str):
-        super().__init__()
-        self.comment_block: CommentBlock = comment_block
-        self.comment_id: str = comment_id
-        self.replies: list[CommentTree] = []
-        
-    def compose(self) -> ComposeResult:
-        """Compose the comment and its replies container."""
-        yield self.comment_block
-        
-    def add_reply(self, reply_tree: CommentTree) -> None:
-        """Add a reply to this comment."""
-        self.replies.append(reply_tree)
-        
-    def on_mount(self) -> None:
-        """Mount replies after the component is mounted."""
-        if self.replies:
-            self.comment_block.has_replies = True
-            self.comment_block.refresh()
-            for reply in self.replies:
-                self.mount(reply)
-        
-    def toggle_replies(self) -> None:
-        """Show or hide replies."""
-        for reply in self.replies:
-            reply.display = not self.comment_block.collapsed
+
+    def __init__(self: Self, comment: Comment, byParent: ByParent) -> None:
+        """
+            Initialise the comment and, inside it, its replies.
+
+            Args:
+                @comment: Comment -> The comment (PRAW)
+                @byParent: ByParent -> All the replies, grouped by parent
+        """
+        super().__init__(Static(Markdown(comment.body), classes="body"), *_build(byParent[comment.fullname], byParent))
+        self.comment: Comment = comment  # L'oggetto PRAW resta qui: servirà per votare, rispondere, ecc.
+        self.border_title = self._headerText()
+
+    def _headerText(self: Self) -> Text:
+        """
+            The header, like '▼ alice · ⬆ 42 · 1h ago'; when closed it also says how many replies it hides.
+
+            Return:
+                Text -> The header
+        """
+        collapsed: bool = self.has_class("-collapsed")
+        score: str = "–" if self.comment.score_hidden else str(self.comment.score)
+        info: str = f" · ⬆ {score} · {_formatTime(self.comment.created_utc)}"
+        if collapsed:
+            hidden: int = len(self.query(CommentTree))
+            if hidden:
+                info += f" · {hidden} {'reply' if hidden == 1 else 'replies'}"
+        return Text.assemble(
+            ("▶ " if collapsed else "▼ ", "bold cyan"),
+            (str(self.comment.author) if self.comment.author else "[deleted]", "bold"),
+            (info, "dim"),
+        )
+
+    def on_click(self: Self, event: Click) -> None:
+        # Solo sui bordi (intestazione o linea verticale): un click nel testo non deve chiudere il commento
+        """
+            A click on the header closes / opens the comment.
+
+            Args:
+                @event: Click -> Textual's click event
+        """
+        if event.widget is self:
+            event.stop()
+            self.setCollapsed(not self.has_class("-collapsed"))
+
+    def setCollapsed(self: Self, collapsed: bool) -> None:
+        """
+            Closes / opens the comment (click or ← →) and updates the header.
+
+            Args:
+                @collapsed: bool -> True to close
+        """
+        self.set_class(collapsed, "-collapsed")
+        self.border_title = self._headerText()
+
+
+class MoreLine(Static):
+    """
+        The "load more comments" line: it downloads the hidden comments and takes their place.
+    """
+
+    DEFAULT_CSS: Final[str] = """
+    MoreLine {
+        color: $accent;
+    }
+
+    MoreLine:hover {
+        text-style: underline;
+    }
+    """
+
+    def __init__(self: Self, more: MoreComments) -> None:
+        # count == 0 è il "continue this thread" di Reddit: il thread va oltre la profondità massima
+        """
+            Initialise the line.
+
+            Args:
+                @more: MoreComments -> The hidden comments (PRAW)
+        """
+        super().__init__(f"+ load {more.count} more comments" if more.count else "continue this thread →")
+        self.more: MoreComments = more
+
+    def on_click(self: Self, event: Click) -> None:
+        """
+            A click starts the download.
+
+            Args:
+                @event: Click -> Textual's click event
+        """
+        event.stop()
+        self.start()
+
+    def start(self: Self) -> None:
+        """
+            Click or Enter: starts the download (once).
+        """
+        if not self.loading:  # evita due download se si clicca due volte
+            self.loading = True
+            self.load()
+
+    @work(thread=True)
+    def load(self: Self) -> None:
+        """
+            Thread: downloads the hidden comments, so the interface doesn't freeze during the request.
+        """
+        try:
+            result: CommentForest | list[Item] = self.more.comments()
+        except Exception as error:  # rete, permessi, ecc.: si avvisa e la riga resta per riprovare
+            self.app.call_from_thread(self._failed, error)
+            return
+        self.app.call_from_thread(self._show, result)
+
+    def _failed(self: Self, error: Exception) -> None:
+        """
+            The download failed: a notification says why, and the line stays to try again.
+
+            Args:
+                @error: Exception -> What went wrong
+        """
+        self.loading = False
+        self.notify(f"Could not load comments: {error}", severity="error")
+
+    def _show(self: Self, result: CommentForest | list[Item]) -> None:
+        """
+            The comments arrived: mounts them in place of the line and moves the cursor to the first one.
+
+            Args:
+                @result: CommentForest | list[Item] -> The downloaded comments
+        """
+        if not self.is_attached:  # il post è stato chiuso mentre si scaricava: non c'è più dove mostrarli
+            return
+        # Reddit dà una lista piatta (un CommentForest per "continue this thread"): si ricostruisce l'albero
+        items: list[Item] = result.list() if isinstance(result, CommentForest) else result
+        byParent: ByParent = _groupByParent(items)
+        widgets: list[Widget] = _build(byParent[self.more.parent_id], byParent)
+        self.parent.mount_all(widgets, before=self)
+        if widgets and self.has_class("-selected"):  # il cursore era qui: passa al primo commento arrivato
+            self.query_ancestor(CommentViewer).select(widgets[0])
+        self.remove()
 
 
 class CommentViewer(VerticalScroll):
-    """Widget scrollabile per mostrare tutti i commenti di un post."""
-    
-    can_focus = True
-    
+    """
+        Scrollable widget with all the comments of a post.
+        It's a single Tab stop: inside there is a cursor (the selected comment) that moves with the keyboard.
+    """
+
+    DEFAULT_CSS: Final[str] = """
+    CommentViewer:focus CommentTree.-selected {
+        border-left: thick $accent;
+        border-title-style: bold reverse;
+    }
+
+    CommentViewer:focus MoreLine.-selected {
+        text-style: bold reverse;
+    }
+    """
+
+    # Sostituiscono ↑ ↓ di VerticalScroll; PgUp / PgDn / Home / End scorrono come prima
+    BINDINGS = [
+        Binding("up", "move(-1)", "Previous comment", group=NAVIGATE),
+        Binding("down", "move(1)", "Next comment", group=NAVIGATE),
+        Binding("left", "close", "Close / go to parent", group=FOLD),
+        Binding("right", "open", "Open", group=FOLD),
+        Binding("enter", "load", "Load more"),
+        Binding("a", "screen.reply", "Reply"),  # la casella per scrivere è della schermata del post
+    ]
+
+    FIRST_BATCH: Final[int] = 10  # bastano a riempire lo schermo, così si vedono subito
+    BATCH: Final[int] = 50        # i successivi a blocchi più grandi: ogni blocco ricalcola il layout di tutto
+
     def __init__(self: Self, commentRoot: CommentForest | None = None, id: str | None = None, classes: str | None = None) -> None:
+        """
+            Initialise the comment viewer.
+
+            Args:
+                @commentRoot: CommentForest | None -> The comments of the post (None: "No comments yet")
+                @id: str | None -> The ID of the widget in the DOM
+                @classes: str | None -> The CSS classes of the widget
+        """
         super().__init__(id=id, classes=classes)
-        self.commentRoot = commentRoot
-        self.comment_trees: dict[str, CommentTree] = {}
+        self.commentRoot: CommentForest | None = commentRoot
+        self.selected: Widget | None = None  # CommentTree o MoreLine sotto il cursore
 
-    def compose(self) -> ComposeResult:
-        """Crea i blocchi dei commenti e li aggiunge al container."""
+    def compose(self: Self) -> ComposeResult:
+        """
+            Only the "No comments yet" line, if there are none: the comments are mounted by _load.
+
+            Return:
+                ComposeResult -> The widgets
+        """
         if not self.commentRoot:
-            # Commenti di prova
-            for i in range(20):
-                comment_id = f"test_{i}"
-                block = CommentBlock(
-                    f"utente{i}", 
-                    f"Questo è un commento di prova numero {i}. Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.",
-                    depth=i % 3,
-                    comment_id=comment_id
-                )
-                tree = CommentTree(block, comment_id)
-                self.comment_trees[comment_id] = tree
-                
-                # Add some fake replies for testing collapse
-                if i % 3 == 0 and i < 15:
-                    reply_id = f"test_{i}_reply"
-                    reply_block = CommentBlock(
-                        f"utente{i+100}",
-                        "Questa è una risposta al commento principale.",
-                        depth=(i % 3) + 1,
-                        comment_id=reply_id
-                    )
-                    reply_tree = CommentTree(reply_block, reply_id)
-                    tree.add_reply(reply_tree)
-                
-                yield tree
-        else:
-            # Commenti reali da PRAW
-            yield from self._process_comments(self.commentRoot.list())
+            yield Static("No comments yet")
 
-    def _process_comments(self, comments, depth: int = 0):
-        """Processa ricorsivamente i commenti e le loro risposte."""
-        for comment in comments:
-            if hasattr(comment, "body") and comment.body:
-                comment_id = getattr(comment, "id", f"comment_{depth}_{id(comment)}")
-                
-                # Check if there are valid replies first
-                has_valid_replies = False
-                reply_trees = []
-                if hasattr(comment, "replies") and comment.replies:
-                    try:
-                        reply_list = list(comment.replies) if hasattr(comment.replies, '__iter__') else []
-                        for reply in reply_list:
-                            if hasattr(reply, "body") and reply.body:
-                                for reply_tree in self._process_comments([reply], depth=depth + 1):
-                                    reply_trees.append(reply_tree)
-                                    has_valid_replies = True
-                    except Exception:
-                        pass
-                
-                # Create comment block with has_replies info
-                block = CommentBlock(
-                    str(comment.author) if comment.author else "[deleted]", 
-                    comment.body, 
-                    depth=depth, 
-                    time_utc=getattr(comment, "created_utc", None),
-                    comment_id=comment_id
-                )
-                block.has_replies = has_valid_replies
-                
-                # Create comment tree
-                tree = CommentTree(block, comment_id)
-                self.comment_trees[comment_id] = tree
-                
-                # Add the collected replies
-                for reply_tree in reply_trees:
-                    tree.add_reply(reply_tree)
-                
-                yield tree
-    
-    def on_comment_block_toggled(self, message: CommentBlock.Toggled) -> None:
-        """Handle comment toggle events."""
-        # Find the parent CommentTree and toggle its replies
-        for tree in self.comment_trees.values():
-            if tree.comment_block == message.comment_block:
-                tree.toggle_replies()
-                break
+    def on_mount(self: Self) -> None:
+        """
+            Starts loading the comments.
+        """
+        if self.commentRoot:
+            self._load()
+
+    @work(exclusive=True)
+    async def _load(self: Self) -> None:
+        """
+            Mounts the comments in batches, letting each one be drawn: the interface stays responsive while loading.
+            At the end it freezes the garbage collector on them (gc.freeze), so the video doesn't stutter.
+        """
+        roots: list[Item] = list(self.commentRoot)
+        byParent: ByParent = _groupByParent(self.commentRoot.list())
+        first: int = self.FIRST_BATCH
+        for batch in [roots[:first]] + [roots[i:i + self.BATCH] for i in range(first, len(roots), self.BATCH)]:
+            await self.mount_all(_build(batch, byParent))
+            if self.selected is None and self.has_focus:  # focus arrivato prima dei commenti: cursore sul primo
+                self.action_move(0)
+            drawn: asyncio.Event = asyncio.Event()
+            self.call_after_refresh(drawn.set)  # senza questa attesa Textual disegna solo alla fine di tutto
+            await drawn.wait()
+        # Il garbage collector ricontrolla ogni oggetto vivo: con migliaia di widget dei commenti ci mette 50-100 ms
+        # e il video si ferma. gc.freeze() gli fa ignorare quelli che ci sono adesso (on_unmount li rimette)
+        gc.freeze()
+
+    def on_unmount(self: Self) -> None:
+        """
+            The post closes: unfreezes the garbage collector, so its objects can be freed.
+        """
+        gc.unfreeze()  # il post si chiude: i suoi oggetti tornano normali e possono essere liberati
+
+    def on_focus(self: Self) -> None:
+        """
+            Arriving with Tab the cursor starts from the first comment.
+        """
+        if self.selected is None or not self.selected.is_attached:
+            self.action_move(0)  # arrivando col Tab il cursore parte dal primo commento
+
+    def check_action(self: Self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """
+            Which keys are active: Enter only on a "load more" line.
+
+            Args:
+                @action: str -> The action of the key
+                @parameters: tuple[object, ...] -> Its parameters
+            Return:
+                bool | None -> True active, False hidden
+        """
+        if action == "load":
+            return isinstance(self.selected, MoreLine)
+        return True
+
+    def _items(self: Self) -> list[Widget]:
+        """
+            Visible comments and "load more" lines, in reading order: the ones inside a closed comment don't count.
+
+            Return:
+                list[Widget] -> The items the cursor can stop on
+        """
+        return [item for item in self.query("CommentTree, MoreLine")
+                if not any(ancestor.has_class("-collapsed") for ancestor in item.ancestors)]
+
+    def select(self: Self, item: Widget) -> None:
+        """
+            Moves the cursor (the highlight) to an item and scrolls to it.
+
+            Args:
+                @item: Widget -> The comment or "load more" line
+        """
+        if self.selected is not None:
+            self.selected.remove_class("-selected")
+        self.selected = item.add_class("-selected")
+        # Dopo il refresh: un "load more" appena caricato non ha ancora una posizione sullo schermo
+        self.call_after_refresh(self.scroll_to_widget, item, animate=False)
+        self.refresh_bindings()  # "Load more" compare nel Footer solo sopra una riga "load more"
+
+    def action_move(self: Self, step: int) -> None:
+        """
+            ↑ ↓: previous / next comment.
+
+            Args:
+                @step: int -> -1 up, +1 down
+        """
+        items: list[Widget] = self._items()
+        if not items:
+            return
+        index: int = items.index(self.selected) + step if self.selected in items else 0
+        self.select(items[max(0, min(index, len(items) - 1))])
+
+    def action_close(self: Self) -> None:
+        """
+            ←: closes the selected comment, or goes to its parent if it's already closed.
+        """
+        item: Widget | None = self.selected
+        if isinstance(item, CommentTree) and not item.has_class("-collapsed"):
+            item.setCollapsed(True)
+        elif item is not None and isinstance(item.parent, CommentTree):  # già chiuso (o "load more"): sale al genitore
+            self.select(item.parent)
+
+    def action_open(self: Self) -> None:
+        """
+            →: opens the selected comment.
+        """
+        if isinstance(self.selected, CommentTree):
+            self.selected.setCollapsed(False)
+
+    def action_load(self: Self) -> None:
+        """
+            Enter on "load more": downloads the hidden comments.
+        """
+        if isinstance(self.selected, MoreLine):
+            self.selected.start()

@@ -12,7 +12,7 @@
 
 /* Vertical container on the right */
 #verticalContainer {
-    width: 50%;
+    width: 1fr;  /* lo spazio rimasto: metà con l'immagine, tutto per testo e video */
     height: 100%;
     overflow-y: auto;
 }
@@ -82,8 +82,9 @@
     overflow-y: auto;
 }
 
-/* Comment input section at the bottom */
+/* Comment input section at the bottom: hidden until c (comment) or a (reply) */
 #sender {
+    display: none;
     width: 100%;
     height: auto;
     dock: bottom;
@@ -97,4 +98,28 @@
 
 #sendButton {
     width: auto;
+}
+
+/* The section with the keyboard focus (Tab / Shift+Tab): a bar on the left for the blocks... */
+#title, #image, #desc, #comments {
+    border-left: blank;  /* as wide as the bar, so nothing moves when the focus arrives */
+}
+
+#title:focus, #image:focus, #desc:focus, #comments:focus {
+    border-left: thick $accent;
+}
+
+/* ...and reversed text for the small ones, like the Link already does */
+#postFlair:focus, #authorInfo:focus {
+    text-style: bold reverse;
+}
+
+/* Full screen (v): Textual adds -maximized. All the width, without the focus bar and the frame */
+#image.-maximized, #image.-maximized:focus {
+    width: 100%;
+    border-left: none;
+}
+
+#image.-maximized ImageViewer {
+    border: none;
 }

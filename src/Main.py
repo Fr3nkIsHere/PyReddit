@@ -40,11 +40,19 @@ from praw import Reddit
 # Graphics
 from Widgets.image.ImageViewer import ImageViewer
 from Widgets.Header import Header
+from Widgets.Screen import PyRedditScreen
 from Code.Subreddit.Post.Post import PostViewer
 
 # Code
 from Code.PyReddit.Login import Login
 from Code.Subreddit.Post.Post import PostFetcher
+
+
+class Home(PyRedditScreen):
+    """
+        The first screen (for now empty): p opens the test post.
+    """
+    BINDINGS = [("p", "app.showPost", "Post")]
 
 
 class Main(App):
@@ -56,11 +64,16 @@ class Main(App):
     # Setting the CSS
     CSS_PATH: Final[str] = "Main.tcss"
     SCREENS = {"seePost": PostViewer}
-    BINDINGS = [("p", "showPost", "Post")]
 
     def __init__(self: Self, 
                  argv: list[str] = argv) -> None:
         
+        """
+            Loads .env, logs in to Reddit (with the saved token, or the first time through the browser) and starts the app.
+
+            Args:
+                @argv: list[str] -> The command line arguments
+        """
         super().__init__()
 
         self.argv: list[str] = argv
@@ -74,12 +87,14 @@ class Main(App):
             exit(1)
 
         # Check for the Login
-        self.redditIstance: Reddit = Login(clientID=getenv("CLIENT_ID"), clientSecret=getenv("CLIENT_SECRET"), Token=None).getIstance() if not self._is_logged() else Login(clientID=getenv("CLIENT_ID"), clientSecret=getenv("CLIENT_SECRET"), Token=getenv("TOKEN")).getIstance()
+        self.redditIstance: Reddit = Login(clientID=getenv("CLIENT_ID"), clientSecret=getenv("CLIENT_SECRET"), Token=None).getIstance() if not self._isLogged() else Login(clientID=getenv("CLIENT_ID"), clientSecret=getenv("CLIENT_SECRET"), Token=getenv("TOKEN")).getIstance()
 
         # TODO: Widget Check
         #self.imageViewer: ImageViewer = ImageViewer(path="debugImages/Test.bmp")
+
+        # self.videoViewer: VideoPlayer = VideoPlayer(path="debugImages/Test.bmp")
         
-        #self.postViewer: PostViewer = PostViewer(PostFetcher(self.redditIstance.submission(id="1jni1s3")))
+        #self.postViewer: PostViewer = PostViewer(PostFetcher(self.redditIstance.submission(id="1yezz49")))
         
         # App Execution
         self.title: str = "PyReddit Alpha 0.5 "
@@ -93,27 +108,38 @@ class Main(App):
         return
 
 
-    def _is_logged(self: Self) -> bool:
+    def _isLogged(self: Self) -> bool:
         """
-            Check if the user is logged or not by checking the Refresh Token
+            Checks if the user is logged, looking for the Refresh Token in the environment (.env).
+
+            Return:
+                bool -> True if there is a token
         """
         if(getenv("TOKEN") is None): return False
         return True
 
     def _on_resize(self: Self) -> None:
         #self.imageViewer.resize(self.size.width, self.size.height)
+        """
+            Textual's resize of the app: nothing to do for now.
+        """
         ...
 
     def action_showPost(self: Self) -> None:
-        self.push_screen(PostViewer(PostFetcher(self.redditIstance.submission(id="1o3rv0p"))))
+        ...
 
 
 
+    def get_default_screen(self: Self) -> Home:
+        # Header & Footer are put by PyRedditScreen, so every screen has them
+        """
+            The screen shown at the start (Header & Footer are put by PyRedditScreen).
 
-    def compose(self: Self) -> ComposeResult:
-        log("Header() >>> Loading the Header Widget!")
-        yield Header(show_clock=True, id="Header") 
-        
+            Return:
+                Home -> The home screen
+        """
+        return Home()
+
         # ! Test of the ImageViewer
         #log("Main() >>> Loading the ImageViewer Widget!")
         #yield self.imageViewer

@@ -35,21 +35,19 @@ from textual.widget import Widget, Size
 from textual.events import MouseMove
 from textual.geometry import Size
 from textual.scroll_view import ScrollView
+from textual.timer import Timer
 from textual import log
 
 from PIL import Image
 from rich_pixels import Pixels
 
 
+GIF_FPS: Final[int] = 12  # at most this many GIF frames per second: the faster ones are skipped, the speed stays right
+
+
 class ImageInfo:
     """
         A simple Class to save Information about an Image
-
-        TODO:
-            - Implement a decent Zoom
-            - Speed up the Rendering Process
-            - Add more function
-            - Add a "Low performance method"
     """
     def __init__(self: Self,
                  name: str = "name.bmp",
@@ -90,8 +88,15 @@ class ImageViewer(ScrollView):
 
     DEFAULT_CSS: Final[str] = (lambda f: f.read())(open("src/Widgets/image/ImageViewer.tcss"))
 
+    can_focus = False  # the keys arrive from the MediaViewer around it: one Tab stop for the image
+
+    ZOOM_STEP: Final[float] = 1.25  # +25% for every + (or mouse wheel)
+    MAX_ZOOM: Final[float] = 8.0    # 800%
+    MAX_LEVEL: Final[int] = 10      # 1.25 ** 10 > 8: the last step stops exactly at 800%
+    PAN_STEP: Final[float] = 0.1    # every arrow moves 10% of the visible area
+
     def __init__(self: Self, 
-                 path: str = "src/Widgets/image/Test.bmp", 
+                 path: str = "", 
                  name: str | None = None,
                  id: str | None = None,
                  classes: str | None = None) -> None:
@@ -118,14 +123,71 @@ class ImageViewer(ScrollView):
 
         self.iwidth: int = self.width           # Image width
         self.iheight: int = self.height         # Image height
-        self.zoom: int = 2                      # Zoom factor
-        self.origin: Tuple[int, int] = (0, 0)   # Image origin
+        self.zoomLevel: int = 0                 # 0 = 100% (the whole image fits the widget)
+        self.center: tuple[float, float] = (0, 0)   # Center of the visible area, in pixels of the original image
 
         # Acquire Image info
         self.imageInfo: ImageInfo = self.acquire()
 
         self.iheight: int = self.imageInfo.height   # Image height
         self.iwidth: int = self.imageInfo.width     # Image width
+        self.center = (self.iwidth / 2, self.iheight / 2)
+
+        # GIF: the file stays open and the frames are read one at a time while it plays (all of them could be hundreds of MB)
+        self.animation: Image.Image | None = Image.open(self.path)
+        if not getattr(self.animation, "is_animated", False):
+            self.animation.close()
+            self.animation = None
+        self.paused: bool = False
+        self.timer: Timer | None = None
+
+    def on_mount(self: Self) -> None:
+        """
+            Starts the animation, if the image is an animated GIF.
+        """
+        if self.animation:
+            self._schedule(self.animation.info.get("duration", 100) / 1000)
+
+    def on_unmount(self: Self) -> None:
+        """
+            Closes the GIF file.
+        """
+        if self.animation:
+            self.animation.close()
+
+    def _schedule(self: Self, delay: float) -> None:
+        """
+            Schedules the next GIF frame (never faster than GIF_FPS).
+
+            Args:
+                @delay: float -> Seconds until the next frame
+        """
+        self.timer = self.set_timer(max(delay, 1 / GIF_FPS), self._nextFrame)
+
+    def _nextFrame(self: Self) -> None:
+        """
+            Goes on of at least 1/GIF_FPS of GIF time (skipping the frames in between) and draws it; at the end it loops.
+        """
+        elapsed: float = 0
+        while elapsed < 1 / GIF_FPS:
+            try:
+                self.animation.seek(self.animation.tell() + 1)
+            except EOFError:
+                self.animation.seek(0)
+            elapsed += max(self.animation.info.get("duration", 100), 10) / 1000  # 0 ms in some GIFs: never stop here
+        self.imageInfo.data = self.animation.convert("RGBA")
+        self.refresh()
+        self._schedule(elapsed)
+
+    def togglePause(self: Self) -> None:
+        """
+            Space: pauses / plays the GIF.
+        """
+        self.paused = not self.paused
+        if self.paused:
+            self.timer.stop()
+        else:
+            self._schedule(0)
 
         self.virtualSize: Size = Size(self.iwidth, self.iheight)   # Virtual Size
         
@@ -147,35 +209,44 @@ class ImageViewer(ScrollView):
 
     def _on_mouse_scroll_up(self: Self, event: MouseMove) -> None:
         """
-            Zoom in the image
+            Mouse wheel up: zoom in.
+
+            Args:
+                @event: MouseMove -> Textual's mouse event
         """
         
         log(f"ImageViewer()._on_mouse_scroll_up() >>> Debug! X: {self.mouseX} || Y: {self.mouseY}")
 
-        self.zoom: int = self.zoom + 0.2
-        self.refresh()
+        self.zoomBy(1)
 
     def _on_mouse_scroll_down(self: Self, event: MouseMove) -> None:
         """
-            DeZoom in the image
+            Mouse wheel down: zoom out.
+
+            Args:
+                @event: MouseMove -> Textual's mouse event
         """
 
         log(f"ImageViewer()._on_mouse_scroll_down() >>> Debug! X: {self.mouseX} || Y: {self.mouseY}")
 
-        if self.zoom >= 1:
-            self.zoom: int = self.zoom - 0.2
-        self.refresh()
+        self.zoomBy(-1)
     
     def on_mouse_move(self: Self, event: MouseMove) -> None:
         """
-            Get the mouse position relative to the widget
+            Saves the mouse position relative to the widget.
+
+            Args:
+                @event: MouseMove -> Textual's mouse event
         """
         self.mouseX: int = event.x
         self.mouseY: int = event.y
         
     def acquire(self: Self) -> ImageInfo:
         """
-            Acquire Image info
+            Opens the image and reads its info.
+
+            Return:
+                ImageInfo -> Name, date, type, size and pixels of the image
         """
 
         try:
@@ -206,47 +277,92 @@ class ImageViewer(ScrollView):
             return info
 
         except IOError:
-            exit(20)
+            return None
         
     def get_content_width(self: Self, container: Size, viewport: Size) -> int:
         """
-            Obtaint the Widget width
+            The width Textual gives to the widget.
+
+            Args:
+                @container: Size -> The size of the container
+                @viewport: Size -> The size of the screen
+            Return:
+                int -> The width
         """
         return self.width
 
     def get_content_height(self: Self, container: Size, viewport: Size, width: int) -> int:
         """
-            Obtaint the Widget height
+            The height Textual gives to the widget.
+
+            Args:
+                @container: Size -> The size of the container
+                @viewport: Size -> The size of the screen
+                @width: int -> The width already decided
+            Return:
+                int -> The height
         """
         return self.height
 
-    def render(self: Self) -> Strip:
+    @property
+    def zoom(self: Self) -> float:
         """
-            Render the image, resizing it
+            The zoom factor.
+
+            Return:
+                float -> 1 = 100%
         """
+        return min(self.ZOOM_STEP ** self.zoomLevel, self.MAX_ZOOM)
 
-        scroll_x, scroll_y = self.scroll_offset # current scroll position
+    def zoomBy(self: Self, step: int) -> None:
+        """
+            +1 zooms in, -1 zooms out (never below 100%), around the center of the visible area.
 
-        orig_width, orig_height = self.imageInfo.width, self.imageInfo.height
-        widget_width, widget_height = self.size.width, self.size.height
+            Args:
+                @step: int -> +1 in, -1 out
+        """
+        self.zoomLevel = max(0, min(self.zoomLevel + step, self.MAX_LEVEL))
+        self.refresh()
+        self.refresh_bindings()  # the arrows change meaning (move / next image): update the Footer
 
-        scale_factor = min(widget_width / orig_width, widget_height / orig_height)
+    def pan(self: Self, dx: int, dy: int) -> None:
+        """
+            Moves the visible area of PAN_STEP in the direction (dx, dy).
 
+            Args:
+                @dx: int -> -1 left, +1 right
+                @dy: int -> -1 up, +1 down
+        """
+        x, y, width, height, _ = self._view()
+        self.center = (x + dx * width * self.PAN_STEP, y + dy * height * self.PAN_STEP)
+        self.refresh()
 
-        new_width = int(orig_width * scale_factor)
-        new_height = int(orig_height * scale_factor)
+    def _view(self: Self) -> tuple[float, float, float, float, float]:
+        """
+            The visible area of the original image (kept inside the image).
 
-        if(new_width >= new_height):
-            missing: int = self.size.width - new_width
-            new_width += missing
-            aspect_ratio = new_width / new_height
-            new_height = int((orig_height * new_width) / orig_width) 
-        else:
-            missing: int = self.size.height - new_height
-            new_height += missing
-            new_height *= 2 
-            new_width = int((orig_width * new_height) / orig_height) 
+            Return:
+                tuple[float, float, float, float, float] -> Center x, center y, width, height and the scale
+                                                            from original pixels to widget pixels
+        """
+        # Rich Pixels draws half cells: every terminal cell is 1 pixel wide and 2 pixels tall
+        boxWidth, boxHeight = self.size.width, self.size.height * 2
+        scale: float = min(boxWidth / self.iwidth, boxHeight / self.iheight) * self.zoom
+        width: float = min(self.iwidth, boxWidth / scale)
+        height: float = min(self.iheight, boxHeight / scale)
+        x: float = min(max(self.center[0], width / 2), self.iwidth - width / 2)
+        y: float = min(max(self.center[1], height / 2), self.iheight - height / 2)
+        return x, y, width, height, scale
 
-        pixel: Pixels = Pixels.from_image(self.imageInfo.data, resize=(new_width, new_height))
-        return pixel
+    def render(self: Self) -> Pixels | str:
+        """
+            Draws the visible area of the image, resized to fit the widget.
 
+            Return:
+                Pixels | str -> The image ("" while the widget has no size)
+        """
+        if not self.size.width or not self.size.height:  # not laid out yet
+            return ""
+        x, y, width, height, scale = self._view()
+        area: Image = self.imageInfo.data.crop((int(x - width / 2), int(y - height / 2), int(x + width / 2), int(y + height / 2)))
+        return Pixels.from_image(area, resize=(max(1, int(width * scale)), max(1, int(height * scale))))

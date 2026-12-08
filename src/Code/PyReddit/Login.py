@@ -26,11 +26,10 @@
 
 from typing import Self, Final
 from praw import Reddit
+from prawcore.exceptions import OAuthException
 from socket import socket, AF_INET, SOCK_STREAM, SOL_SOCKET, SO_REUSEADDR
 from random import randint
 
-#from pydub import AudioSegment
-#import simpleaudio
 
 class Login:
     """
@@ -54,8 +53,9 @@ class Login:
                     user_agent="PyReddit/0.5"
                 )
                 print(f"PyRedit is now Logged! User: {self.redditIstance.user.me()}.")
+                # Tanto il token è valido solo per 30 minuti (fuck u/spez)
                 return
-            except:
+            except OAuthException:
                 print("Not a valid Token, re-authenticating...")
 
                 # First of all: Deleting the old Token
@@ -83,9 +83,9 @@ class Login:
         #self.token: str = input("!Debug! Inserire Code: ")
         self.client: socket = self.createConnection()
         data: str = self.client.recv(8192).decode("utf-8", errors="replace")
-        param_tokens: list[str] = data.split(" ", 2)[1].split("?", 1)[1].split("&")
+        paramTokens: list[str] = data.split(" ", 2)[1].split("?", 1)[1].split("&")
         self.params: dict[str: str] = {
-            key: value for (key, value) in [token.split("=") for token in param_tokens]
+            key: value for (key, value) in [token.split("=") for token in paramTokens]
         }
         
         # State Check

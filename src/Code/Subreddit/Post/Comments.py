@@ -26,6 +26,7 @@
 
 import asyncio
 import gc
+import re
 from collections import defaultdict
 from time import time
 from typing import Self, Final
@@ -41,6 +42,9 @@ from textual.containers import Vertical, VerticalScroll
 from textual.events import Click
 from textual.widget import Widget
 from textual.widgets import Static
+
+from Code.Subreddit.Post.Media import GALLERY, GIPHY_GIF, MediaViewer, mediaLink
+from Widgets.Screen import PyRedditScreen
 
 
 type Item = Comment | MoreComments
@@ -83,6 +87,35 @@ def _groupByParent(items: list[Item]) -> ByParent:
     return byParent
 
 
+def _media(comment: Comment) -> tuple[str, list[str]]:
+    """
+        The images and GIFs of a comment and its text without Reddit's links to them: the 🖼 line says they're there.
+        Those put in the comment (in the subreddits that allow them, GIPHY too) and the GIPHY, tenor and imgur links
+        written in the text, which stay in the text. The emotes of the sub are left out: little stickers in the text,
+        not images to open.
+
+        Args:
+            @comment: Comment -> The comment (PRAW)
+        Return:
+            tuple[str, list[str]] -> The text, the URLs of the images (for the GIFs the GIF)
+    """
+    body: str = comment.body
+    urls: list[str] = []
+    for key, item in (getattr(comment, "media_metadata", None) or {}).items():  # the same format as a post's gallery
+        source: dict = item.get("s") or {}
+        giphy: re.Match[str] | None = re.fullmatch(r"giphy\|([A-Za-z0-9]+)(?:\|.*)?", key)  # giphy|id or giphy|id|downsized
+        if giphy:  # Reddit often marks them "invalid", without address: the GIF of its id
+            urls.append(GIPHY_GIF.format(giphy[1]))
+        elif item.get("status") == "valid" and not key.startswith("emote|") and ("u" in source or "gif" in source):
+            urls.append(source.get("u") or source["gif"])
+        else:
+            continue  # not ready yet (or failed), or an emote
+        # In the text Reddit puts a markdown image or link to it (![gif](giphy|id)) or its bare URL (preview.redd.it/id.png?...)
+        body = re.sub(rf"!?\[[^\]]*\]\([^)]*{re.escape(key)}[^)]*\)|https?://\S*{re.escape(key)}\S*", "", body)
+    links: list[str | None] = [mediaLink(url.rstrip(".,;:!?*")) for url in re.findall(r"https?://[^\s)\]>]+", body)]
+    return body, list(dict.fromkeys(urls + [link for link in links if link]))  # the same link twice: one image
+
+
 def _build(items: list[Item], byParent: ByParent) -> list[Widget]:
     """
         One widget per item: CommentTree for the comments, MoreLine for the "load more comments".
@@ -119,6 +152,9 @@ class CommentTree(Vertical):
     CommentTree.-collapsed > * {
         display: none;
     }
+    CommentTree > MediaViewer {
+        height: 12;  /* the images under the text: small, one at a time */
+    }
     """
 
     def __init__(self: Self, comment: Comment, byParent: ByParent) -> None:
@@ -129,8 +165,12 @@ class CommentTree(Vertical):
                 @comment: Comment -> The comment (PRAW)
                 @byParent: ByParent -> All the replies, grouped by parent
         """
-        super().__init__(Static(Markdown(comment.body), classes="body"), *_build(byParent[comment.fullname], byParent))
+        body, media = _media(comment)
+        super().__init__(Static(Markdown(body), classes="body"), *([MediaLine(len(media))] if media else []),
+                         *_build(byParent[comment.fullname], byParent))
         self.comment: Comment = comment  # L'oggetto PRAW resta qui: servirà per votare, rispondere, ecc.
+        self.media: list[str] = media    # its images and GIFs: Enter (or a click on the 🖼 line) shows them under the text
+        self.viewer: MediaViewer | None = None  # the images under the text, while they're shown
         self.border_title = self._headerText()
 
     def _headerText(self: Self) -> Text:
@@ -174,6 +214,118 @@ class CommentTree(Vertical):
         """
         self.set_class(collapsed, "-collapsed")
         self.border_title = self._headerText()
+
+    def showMedia(self: Self, show: bool) -> None:
+        """
+            Enter (or a click on the 🖼 line): shows / hides the comment's images under its text, small and one at a time.
+            The keys stay to the comments: n / b change image, f opens them full screen.
+
+            Args:
+                @show: bool -> True to show them, False to hide them
+        """
+        if show and self.viewer is None:
+            self.viewer = MediaViewer(self.media, f"comment_{self.comment.id}", hidden=False)  # opened on purpose: NSFW not hidden
+            self.viewer.can_focus = False  # one Tab stop for all the comments: its keys come from CommentViewer
+            self.mount(self.viewer, after=self.query_one(MediaLine))
+        elif not show and self.viewer is not None:
+            self.viewer.remove()
+            self.viewer = None
+        self.query_one(MediaLine).shown(self.viewer is not None)
+        self.refresh_bindings()  # in the Footer: Show / Hide images, and b n with more than one
+
+    def fullScreen(self: Self) -> None:
+        """
+            f: the comment's images full screen, with zoom, from the one under the text: Esc comes back here.
+        """
+        self.app.push_screen(CommentMedia(self.media, self.comment, self.viewer.index if self.viewer else 0))
+
+
+class MediaLine(Static):
+    """
+        The "🖼 2 images" line of a comment with images or GIFs: Enter (or a click) shows / hides them under the text.
+    """
+
+    DEFAULT_CSS: Final[str] = """
+    MediaLine {
+        color: $accent;
+    }
+    MediaLine:hover {
+        text-style: underline;
+    }
+    """
+
+    def __init__(self: Self, count: int) -> None:
+        """
+            Initialise the line.
+
+            Args:
+                @count: int -> How many images and GIFs the comment has
+        """
+        super().__init__()
+        self.count: int = count
+        self.shown(False)
+
+    def shown(self: Self, shown: bool) -> None:
+        """
+            Writes the line: how many images, and what Enter does now.
+
+            Args:
+                @shown: bool -> True if the images are shown under the text
+        """
+        self.update(f"🖼 {self.count} {'image' if self.count == 1 else 'images'} · Enter to {'hide' if shown else 'show'}")
+
+    def on_click(self: Self, event: Click) -> None:
+        """
+            A click shows / hides the images (and doesn't close the comment).
+
+            Args:
+                @event: Click -> Textual's click event
+        """
+        event.stop()
+        tree: CommentTree = self.query_ancestor(CommentTree)
+        tree.showMedia(tree.viewer is None)
+
+
+class CommentMedia(PyRedditScreen):
+    """
+        The images and GIFs of a comment, full screen, with the same viewer as the posts:
+        ← → between them, zoom, GIFs animated (f on the comment). Esc goes back to the comments.
+    """
+
+    BINDINGS = [Binding("escape", "app.pop_screen", "Close")]
+
+    def __init__(self: Self, urls: list[str], comment: Comment, start: int = 0) -> None:
+        """
+            Initialise the screen.
+
+            Args:
+                @urls: list[str] -> The URLs of the images and GIFs
+                @comment: Comment -> Their comment (PRAW)
+                @start: int -> The image to start from (the one shown under the comment)
+        """
+        super().__init__()
+        self.urls: list[str] = urls
+        self.commentId: str = comment.id
+        self.start: int = start
+        self.sub_title: str = f" u/{comment.author or '[deleted]'}: {len(urls)} {'image' if len(urls) == 1 else 'images'}"
+
+    def compose(self: Self) -> ComposeResult:
+        """
+            Header, Footer and the viewer (the cache names start with comment_: never the same as a post's).
+
+            Return:
+                ComposeResult -> The widgets
+        """
+        yield from super().compose()
+        viewer: MediaViewer = MediaViewer(self.urls, f"comment_{self.commentId}", hidden=False)  # opened on purpose: NSFW not hidden
+        viewer.index = self.start
+        yield viewer
+
+    def on_mount(self: Self) -> None:
+        """
+            The keys go to the viewer.
+        """
+        self.query_one(MediaViewer).focus()
 
 
 class MoreLine(Static):
@@ -285,6 +437,11 @@ class CommentViewer(VerticalScroll):
         Binding("left", "close", "Close / go to parent", group=FOLD),
         Binding("right", "open", "Open", group=FOLD),
         Binding("enter", "load", "Load more"),
+        Binding("enter", "media(True)", "Show images"),  # same key: check_action keeps only the right one (and the Footer shows it)
+        Binding("enter", "media(False)", "Hide images"),
+        Binding("b", "image(-1)", "Previous image", group=GALLERY),
+        Binding("n", "image(1)", "Next image", group=GALLERY),
+        Binding("f", "fullScreen", "Full screen"),
         Binding("a", "screen.reply", "Reply"),  # la casella per scrivere è della schermata del post
     ]
 
@@ -366,6 +523,13 @@ class CommentViewer(VerticalScroll):
         """
         if action == "load":
             return isinstance(self.selected, MoreLine)
+        tree: CommentTree | None = self.selected if isinstance(self.selected, CommentTree) and self.selected.media else None
+        if action == "media":  # (True,): Show images, (False,): Hide images
+            return tree is not None and (tree.viewer is None) == parameters[0]
+        if action == "image":
+            return tree is not None and tree.viewer is not None and len(tree.media) > 1
+        if action == "fullScreen":
+            return tree is not None
         return True
 
     def _items(self: Self) -> list[Widget]:
@@ -428,3 +592,32 @@ class CommentViewer(VerticalScroll):
         """
         if isinstance(self.selected, MoreLine):
             self.selected.start()
+
+    def action_media(self: Self, show: bool) -> None:
+        """
+            Enter on a comment with images or GIFs: shows / hides them under its text (scrolling to them if they're below).
+
+            Args:
+                @show: bool -> True to show them, False to hide them
+        """
+        if isinstance(self.selected, CommentTree) and self.selected.media:
+            self.selected.showMedia(show)
+            if self.selected.viewer is not None:
+                self.call_after_refresh(self.scroll_to_widget, self.selected.viewer, animate=False)
+
+    def action_image(self: Self, step: int) -> None:
+        """
+            n / b: next / previous of the images shown under the selected comment (they go round).
+
+            Args:
+                @step: int -> +1 next, -1 previous
+        """
+        if isinstance(self.selected, CommentTree) and self.selected.viewer is not None:
+            self.selected.viewer.action_step(step)
+
+    def action_fullScreen(self: Self) -> None:
+        """
+            f: the images of the selected comment full screen.
+        """
+        if isinstance(self.selected, CommentTree) and self.selected.media:
+            self.selected.fullScreen()

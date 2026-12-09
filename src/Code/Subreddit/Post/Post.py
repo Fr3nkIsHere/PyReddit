@@ -26,7 +26,8 @@
 
 from praw.reddit import Submission, Redditor, Subreddit
 from praw.models.comment_forest import CommentForest
-from typing import Self, Final
+from concurrent.futures import ThreadPoolExecutor
+from typing import Self, Final, Iterable
 from os import stat
 from os.path import getsize
 from urllib.parse import urlparse
@@ -38,12 +39,18 @@ from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.widget import Widget
 from textual.widgets import Static, Markdown, Link, Input, Button
 from textual import log, work
+from PIL import Image
+from rich.console import Console
+from rich.text import Text
+from textual_image.renderable import TGPImage
 
 from Widgets.Screen import PyRedditScreen
+from Widgets.image import CellImage
+from Widgets.image.CellImage import kittyCells, kittyCommand, kittySend
 from Widgets.image.ImageViewer import ImageViewer
 from Widgets.video.VideoPlayer import VideoPlayer
 from Code.Subreddit.Post.Comments import CommentViewer, CommentTree
-from Code.Subreddit.Post.Media import MediaViewer, mediaUrls, videoSource
+from Code.Subreddit.Post.Media import MediaViewer, mediaUrls, obtain, videoSource
 
 
 ZOOM: Final[Binding.Group] = Binding.Group("Zoom", compact=True)  # + and - in the Footer as one entry
@@ -52,19 +59,69 @@ VOLUME: Final[Binding.Group] = Binding.Group("Volume", compact=True)  # on video
 REDDIT_DOMAINS: Final[tuple[str, ...]] = ("reddit.com", "redd.it")  # redd.it covers i. / v. / preview.redd.it
 
 
-def flairText(richtext: list[dict] | None, text: str | None) -> str | None:
+EMOJIS: dict[str, Text] = {}  # kitty: the emoji of the flairs (and the icons of the subreddits) already sent, by URL -> the cells that show them
+
+
+def loadEmojis(richtexts: list[list[dict] | None], icons: Iterable[str] = ()) -> None:
     """
-        A flair without its emoji (they are images of the subreddit, a terminal line can't draw them).
+        Thread: in kitty downloads the emoji of these flairs and sends them to kitty, each only once per session
+        (the same emoji is in many posts); then flairText shows them. Elsewhere it does nothing.
+
+        Args:
+            @richtexts: list[list[dict] | None] -> The flairs, as Reddit sends them ("e": "text" or "emoji")
+            @icons: Iterable[str] -> Other small square images sent the same way, 2 × 1 cells: the icons of the
+                                     subreddits in the home ("" skipped)
+    """
+    if not CellImage.KITTY:
+        return
+    urls: set[str] = ({part["u"] for richtext in richtexts for part in richtext or []
+                       if part.get("e") == "emoji" and part.get("u")} | set(filter(None, icons))) - EMOJIS.keys()
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(_sendEmoji, urls))
+
+
+def _sendEmoji(url: str) -> None:
+    """
+        Thread: an emoji from the cache (downloaded if missing) to kitty, 2 × 1 cells (a square).
+
+        Args:
+            @url: str -> The emoji: its last two pieces are the name in the cache (the first is the subreddit's)
+    """
+    try:
+        with Image.open(obtain(url, f"cache/emoji/{'_'.join(urlparse(url).path.split('/')[-2:])}")) as image:
+            cell = CellImage.get_cell_size()
+            emoji: Image.Image = image.convert("RGBA")
+        emoji.thumbnail((2 * cell.width, cell.height))
+    except Exception:  # not downloadable or not an image: the flair keeps its text
+        return
+    imageId: int = next(TGPImage._image_id_counter)  # shortcut: textual-image's private counter (never the ID of a thumbnail), own counter if it changes
+    kittySend(emoji, a="t", i=imageId)
+    kittyCommand(a="p", U=1, i=imageId, c=2, r=1)
+    cells = next(iter(Console().render(kittyCells(imageId, 2, 1))))  # one line: its text and colour (= the ID)
+    EMOJIS[url] = Text(cells.text.rstrip("\n"), cells.style)
+
+
+def flairText(richtext: list[dict] | None, text: str | None) -> str | Text | None:
+    """
+        A flair: in kitty with its emoji as images (if loadEmojis already sent them), elsewhere without them.
 
         Args:
             @richtext: list[dict] | None -> The flair pieces from Reddit ("e": "text" or "emoji")
             @text: str | None -> The plain flair text, used when there is no richtext
         Return:
-            str | None -> Only the text, the emoji names (without the colons) if the flair is made only of emoji,
-                          None without a flair
+            str | Text | None -> Text with the emoji in kitty; otherwise only the text, the emoji names (without the
+                                 colons) if the flair is made only of emoji; None without a flair
     """
     if not richtext:  # flair without the richtext version: the text as it is
         return text
+    pieces: list[str | Text] = [part.get("t", "") if part.get("e") == "text" else EMOJIS.get(part.get("u", ""), "")
+                                for part in richtext]
+    if any(isinstance(piece, Text) for piece in pieces):  # kitty: text and emoji in their order
+        if isinstance(pieces[0], str):
+            pieces[0] = pieces[0].lstrip()
+        if isinstance(pieces[-1], str):
+            pieces[-1] = pieces[-1].rstrip()
+        return Text.assemble(*pieces)
     words: str = "".join(part.get("t", "") for part in richtext if part.get("e") == "text").strip()
     return words or " ".join(part["a"].strip(":") for part in richtext if part.get("e") == "emoji") or None
 
@@ -104,11 +161,12 @@ class PostFetcher():
         self.video: str | None = videoSource(vars(self.post))  # streaming HLS del video, None se non c'è
         self.media: list[str] = [] if self.video else mediaUrls(vars(self.post))  # URL delle immagini: vuota per testo e video
         self.author: Redditor = self.post.author
-        self.authorFlair: str | None = flairText(getattr(self.post, "author_flair_richtext", None), self.post.author_flair_text)
+        loadEmojis([getattr(self.post, "author_flair_richtext", None), getattr(self.post, "link_flair_richtext", None)])
+        self.authorFlair: str | Text | None = flairText(getattr(self.post, "author_flair_richtext", None), self.post.author_flair_text)
         self.subreddit: Subreddit = self.post.subreddit
         self.locked: bool = self.post.locked
         self.archived: bool = self.post.archived
-        self.postFlair: str | None = flairText(getattr(self.post, "link_flair_richtext", None), self.post.link_flair_text)
+        self.postFlair: str | Text | None = flairText(getattr(self.post, "link_flair_richtext", None), self.post.link_flair_text)
         self.externalUrl: str | None = externalUrl(vars(self.post))
         self.description: str = self.post.selftext
         self.isSpoiler: bool = self.post.spoiler
@@ -166,9 +224,9 @@ class PostViewer(PyRedditScreen):
                 Vertical(
                     Markdown(f"# {self.fetcher.name} {'🔒' if self.fetcher.locked else '' }", id="title"),
                     Horizontal(
-                        Static(f"📌 {self.fetcher.postFlair}", id="postFlair") if self.fetcher.postFlair else Static("", id="postFlair"),
+                        Static(Text.assemble("📌 ", self.fetcher.postFlair), id="postFlair") if self.fetcher.postFlair else Static("", id="postFlair"),
                         Link("See the original Post!", url=self.fetcher.url, tooltip=self.fetcher.url),
-                        Static(f"u/{self.fetcher.author} • {self.fetcher.authorFlair}" if self.fetcher.authorFlair else f"u/{self.fetcher.author}", id="authorInfo"),
+                        Static(Text.assemble(f"u/{self.fetcher.author} • ", self.fetcher.authorFlair) if self.fetcher.authorFlair else f"u/{self.fetcher.author}", id="authorInfo"),
                         id="info"
                     ),
                     Horizontal(

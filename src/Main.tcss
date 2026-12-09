@@ -1,4 +1,4 @@
-Screen{
+PyRedditScreen{
     background: rgb(15, 15, 35);
 }
 

@@ -10,6 +10,7 @@ __pycache__/
 
 # Dati di runtime e file personali di test
 cache/
+muted.json
 debugImages/
 music/
 

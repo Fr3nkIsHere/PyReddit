@@ -24,8 +24,11 @@
 *****************************************************************************************
 """
 
+import html
 import os
+import re
 from typing import Self, Final
+from urllib.parse import urlparse
 
 import requests
 from PIL import Image
@@ -41,6 +44,9 @@ from Widgets.video.VideoPlayer import VideoPlayer, SEEK_STEP
 
 
 IMAGE_EXTENSIONS: Final[tuple[str, ...]] = (".jpg", ".jpeg", ".png", ".gif", ".webp")
+HEADERS: Final[dict[str, str]] = {"User-Agent": "PyReddit/0.5"}  # come verso Reddit (Login.py): imgur rifiuta python-requests (429)
+OG_IMAGE: Final[re.Pattern[str]] = re.compile(r'<meta[^>]*(?:property|name)="og:image"[^>]*content="(https://[^"]+)"')
+GIPHY_GIF: Final[str] = "https://media.giphy.com/media/{}/giphy.gif"  # la GIF originale di un id di GIPHY
 GALLERY: Final[Binding.Group] = Binding.Group("Image", compact=True)  # nel Footer: "←→ Image"
 MOVE: Final[Binding.Group] = Binding.Group("Move", compact=True)      # nel Footer: "←→↑↓ Move"
 SEEK: Final[Binding.Group] = Binding.Group(f"±{SEEK_STEP} s", compact=True)  # nel Footer: "←→ ±5 s"
@@ -64,9 +70,36 @@ def videoSource(data: dict) -> str | None:
     return (video.get("hls_url") or video.get("fallback_url")) if video else None
 
 
+def mediaLink(url: str) -> str | None:
+    """
+        The image or GIF behind a GIPHY, tenor or imgur link (posts that point there, links written in the comments).
+        GIPHY and imgur have it in the address; tenor and the imgur albums only in their page: obtain reads it there.
+
+        Args:
+            @url: str -> A link
+        Return:
+            str | None -> What to download, None if it isn't a GIPHY / tenor / imgur image or GIF
+    """
+    parts = urlparse(url)
+    site: re.Match[str] | None = re.search(r"(?:^|\.)(giphy|tenor|imgur)\.com$", parts.hostname or "")
+    if not site:
+        return None
+    if parts.path.lower().endswith(IMAGE_EXTENSIONS):  # già il file: media.giphy.com/…/giphy.gif, i.imgur.com/id.png…
+        return url
+    if site[1] == "giphy" and (page := re.fullmatch(r"/(?:gifs|stickers|embed)/(?:[\w-]*-)?([A-Za-z0-9]+)/?", parts.path)):
+        return GIPHY_GIF.format(page[1])  # l'id è l'ultimo pezzo: /gifs/titolo-id
+    if site[1] == "imgur" and (page := re.fullmatch(r"/([A-Za-z0-9]{5,7})(?:\.\w+)?/?", parts.path)):
+        return f"https://i.imgur.com/{page[1]}.jpeg"  # imgur dà l'originale con ogni estensione, GIF animate comprese (.gifv è una pagina)
+    if site[1] == "tenor" and re.match(r"(?:/[\w-]+)?/view/", parts.path):  # anche tenor.com/it/view/…
+        return url  # la GIF è scritta solo nella sua pagina: la legge obtain
+    if site[1] == "imgur" and re.match(r"/(?:a|gallery)/", parts.path):
+        return url  # shortcut: an album shows only its first image (the one in its page), the others need imgur's API
+    return None
+
+
 def mediaUrls(data: dict) -> list[str]:
     """
-        The images of a post (galleries and GIFs too), in the right order.
+        The images of a post (galleries and GIFs too, GIPHY, tenor and imgur ones too), in the right order.
 
         Args:
             @data: dict -> The raw data of the post (e.g. vars(submission))
@@ -75,7 +108,8 @@ def mediaUrls(data: dict) -> list[str]:
     """
     if data.get("crosspost_parent_list"):  # un crosspost mostra i media del post originale
         data = data["crosspost_parent_list"][0]
-    if data.get("is_video") or data.get("post_hint") == "rich:video":
+    link: str | None = mediaLink(data.get("url", ""))  # GIPHY, tenor, imgur: la loro immagine o GIF
+    if data.get("is_video") or (data.get("post_hint") == "rich:video" and not link):  # YouTube & co.: niente da mostrare
         return []
     if data.get("is_gallery"):
         meta: dict = data.get("media_metadata") or {}
@@ -87,6 +121,10 @@ def mediaUrls(data: dict) -> list[str]:
     gif: dict | None = images[0].get("variants", {}).get("gif") if images else None
     if gif:  # GIF: la copia ridotta di Reddit (fino a 1080 px) pesa molto meno dell'originale e basta al terminale
         return [(gif.get("resolutions") or [gif["source"]])[-1]["url"]]
+    if images and data.get("domain", "").endswith("imgur.com"):  # imgur: prima la copia di Reddit, così a imgur non si chiede niente
+        return [images[0]["source"]["url"]]
+    if link:  # GIPHY e tenor: la GIF animata (la copia di Reddit è ferma); imgur se Reddit non ne ha una copia
+        return [link]
     if data.get("post_hint") == "image" or data.get("url", "").lower().endswith(IMAGE_EXTENSIONS):
         return [data["url"]]
     return [images[0]["source"]["url"]] if images else []  # link ad articoli ecc.: l'anteprima
@@ -112,6 +150,7 @@ def _isImage(path: str) -> bool:
 def obtain(url: str, path: str) -> str:
     """
         Gives the image from the cache, downloading it if it's missing or not a valid image.
+        From a page (tenor, imgur albums) it takes the image the page shows in its previews (og:image).
 
         Args:
             @url: str -> Where to download it
@@ -121,8 +160,13 @@ def obtain(url: str, path: str) -> str:
     """
     if _isImage(path):
         return path
-    response: requests.Response = requests.get(url, timeout=20)
+    response: requests.Response = requests.get(url, timeout=20, headers=HEADERS)
     response.raise_for_status()
+    page: re.Match[str] | None = (OG_IMAGE.search(response.text)
+                                  if response.headers.get("Content-Type", "").startswith("text/html") else None)
+    if page:  # una pagina: si scarica l'immagine che mostra nelle anteprime (solo https)
+        response = requests.get(html.unescape(page[1]), timeout=20, headers=HEADERS)
+        response.raise_for_status()
     if not response.headers.get("Content-Type", "").startswith("image/"):
         raise ValueError(f"not an image ({response.headers.get('Content-Type')})")
     os.makedirs(os.path.dirname(path), exist_ok=True)

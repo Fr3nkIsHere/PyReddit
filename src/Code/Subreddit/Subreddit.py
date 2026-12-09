@@ -44,13 +44,12 @@ from textual import work
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
-from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widgets import Button, Checkbox, Input, Label, OptionList, Select, Static, TabbedContent, TabPane, TextArea
 from textual.widgets.option_list import Option
 from textual_image.renderable import HalfcellImage, TGPImage
 
-from Widgets.Screen import PyRedditScreen
+from Widgets.Screen import Popup, PyRedditScreen
 from Widgets.LoadingBar import LoadingBar
 from Widgets.image import CellImage
 from Widgets.image.CellImage import CoverImage, cellImage
@@ -59,7 +58,8 @@ from Code.Subreddit.Post.Media import IMAGE_EXTENSIONS, obtain
 from Code.Subreddit.Post.Post import EMOJIS, PostFetcher, PostViewer, flairText, loadEmojis
 
 
-POSTS_PER_PAGE: Final[int] = 25     # posts added at a time: the next ones when the cursor reaches the last post
+POSTS_PER_PAGE: Final[int] = 25     # posts asked to Reddit and added at a time (Reddit sends up to 100: the first ones would wait for all)
+PAGE_AHEAD: Final[int] = 5          # the next page starts downloading when the cursor is this many posts from the end
 THUMB_COLS: Final[int] = 10         # thumbnail of a post, in cells: with cells twice as tall as wide about 5:3
 THUMB_ROWS: Final[int] = 3
 THUMB_WORKERS: Final[int] = 8       # thumbnails downloaded at the same time
@@ -98,8 +98,9 @@ def compactNumber(number: int) -> str:
 
 def thumbnailUrl(data: dict) -> str | None:
     """
-        The thumbnail of a post: the small image Reddit makes for it (for GIFs and videos one of their frames);
-        for NSFW and spoilers the blurred copy Reddit makes of the preview.
+        The thumbnail of a post: the small image Reddit makes for it (for GIFs and videos one of their frames, for
+        galleries their first image); for NSFW and spoilers the blurred copy Reddit makes of the preview (of a
+        gallery, of its first image).
 
         Args:
             @data: dict -> The raw data of the post, as it comes in the list (e.g. vars(submission))
@@ -107,14 +108,37 @@ def thumbnailUrl(data: dict) -> str | None:
             str | None -> The URL, None if the post has no image (text, links without preview...)
     """
     if not (data.get("over_18") or data.get("spoiler")):
-        url: str = data.get("thumbnail") or ""
+        url: str = galleryThumbnail(data) or data.get("thumbnail") or ""
         return url if url.startswith("http") else None  # otherwise "self", "default", "image", "nsfw"...
     for post in [data, *(data.get("crosspost_parent_list") or [])]:  # a crosspost may have only the original's preview
         images: list[dict] = (post.get("preview") or {}).get("images") or []
         blurred: dict | None = images[0].get("variants", {}).get("obfuscated") if images else None
         if blurred:
             return (blurred.get("resolutions") or [blurred["source"]])[0]["url"]  # the smallest copy: it's blurred anyway
-    return None  # galleries and the rest have no blurred copy in the list: better nothing than the image
+    return galleryThumbnail(data, blurred=True)  # None if there's no blurred copy: better nothing than the image
+
+
+def galleryThumbnail(data: dict, blurred: bool = False) -> str | None:
+    """
+        The first image of a gallery (the first not deleted), as one of the small copies Reddit makes of each image:
+        the smallest at least as wide as Reddit's thumbnails (140 px), not the original of some MB. blurred: the
+        blurred copy Reddit makes for NSFW and spoilers (its smallest: it's blurred anyway).
+
+        Args:
+            @data: dict -> The raw data of the post (vars(submission)): a crosspost has the gallery in the original
+            @blurred: bool -> True: only a blurred copy ("o" in media_metadata), never the clear ones ("p")
+        Return:
+            str | None -> The URL, None if the post isn't a gallery (or Reddit sent no copies of that kind)
+    """
+    for post in [data, *(data.get("crosspost_parent_list") or [])]:
+        meta: dict = post.get("media_metadata") or {}
+        for item in (post.get("gallery_data") or {}).get("items", []):
+            copies: list[dict] = meta.get(item["media_id"], {}).get("o" if blurred else "p") or []  # none if it failed
+            if copies and not item.get("is_deleted"):
+                if blurred:
+                    return min(copies, key=lambda copy: copy.get("x", 0))["u"]
+                return next((copy["u"] for copy in copies if copy.get("x", 0) >= 140), copies[-1]["u"])  # from the smallest
+    return None
 
 
 def iconUrl(data: dict) -> str:
@@ -140,7 +164,11 @@ def _thumbnail(url: str) -> TGPImage | HalfcellImage:
         Return:
             TGPImage | HalfcellImage -> The thumbnail, THUMB_COLS × THUMB_ROWS cells
     """
-    with Image.open(obtain(url, f"cache/thumbs/{os.path.basename(urlparse(url).path)}")) as image:
+    parts = urlparse(url)
+    # shortcut: a blurred copy is recognised by blur= in its URL (all of Reddit's have it); if one hadn't, a gallery
+    # seen clear and marked NSFW later would show the clear copy from the cache: then pass the kind from thumbnailUrl
+    name: str = ("blurred-" if "blur=" in parts.query else "") + os.path.basename(parts.path)  # gallery copies: same file name
+    with Image.open(obtain(url, f"cache/thumbs/{name}")) as image:
         return cellImage(image, THUMB_COLS, THUMB_ROWS)
 
 
@@ -294,6 +322,28 @@ class PostList(OptionList):
         Binding("tab", "app.focus_next", "Sidebar"),
     ]
 
+    def _replace_option_prompt(self: Self, index: int, prompt: RenderableType) -> None:
+        # shortcut: Textual's private caches (8.2.8, pinned in requirements.txt); if an update renames them, delete this method: Textual's own works, only slower
+        """
+            Replaces the row of a post (its thumbnail or the emoji of its flair arrived). Textual would measure again
+            every row, drawing them all: 171 ms for each thumbnail with 500 posts. When the height stays the same (the
+            thumbnail takes exactly the place of its empty space) only the rows on screen are drawn again.
+
+            Args:
+                @index: int -> The row
+                @prompt: RenderableType -> Its new content
+        """
+        option: Option = self.get_option_at_index(index)
+        height: int | None = self._heights.get(index)  # as it was measured (None: not laid out yet)
+        option._set_prompt(prompt)
+        padding = self.get_component_styles("option-list--option").padding
+        width: int = self.scrollable_content_region.width - self._get_left_gutter_width() - padding.width  # as Textual measures it
+        if height is not None and self._get_visual(option).get_height(self.styles, width) + option._divider == height:
+            self._option_render_cache.clear()  # only the rows drawn on screen are drawn again
+            self.refresh()
+        else:
+            self._clear_caches()
+
 
 class RuleList(OptionList):
     """
@@ -327,6 +377,7 @@ class PostFeed(PyRedditScreen):
     ]
 
     SHOW_SUBREDDIT: bool = False  # True: posts of many subreddits, each row says which one (with its icon, in kitty)
+    STEP_POSTS: bool = False      # True: in a post, Ctrl+← / Ctrl+→ open the post before / after in the list
 
     def __init__(self: Self, where: str, searchPlace: str, sorts: dict[str, bool]) -> None:
         """
@@ -472,8 +523,8 @@ class PostFeed(PyRedditScreen):
             self._loadThumbnails(thumbnails)
         if self.postList.highlighted is None:
             self.postList.highlighted = 0
-        elif self.postList.highlighted == self.postList.option_count - 1:
-            self._loadMore()  # still on the last post (the page had only repeats): the next page
+        elif self.postList.highlighted >= self.postList.option_count - PAGE_AHEAD:
+            self._loadMore()  # still near the end (the page had only repeats): the next page
 
     def _row(self: Self, postId: str) -> Table:
         """
@@ -499,8 +550,8 @@ class PostFeed(PyRedditScreen):
             for future in as_completed(futures):
                 try:
                     image: RenderableType = future.result()
-                except Exception:  # not downloadable or not an image: the row without it
-                    image = ""
+                except Exception:  # not downloadable or not an image: its empty space stays, the rows don't jump
+                    image = WAITING
                 self.app.call_from_thread(self._showThumbnail, futures[future], image)
 
     @work(thread=True)
@@ -532,7 +583,7 @@ class PostFeed(PyRedditScreen):
 
             Args:
                 @postId: str -> The post
-                @image: RenderableType -> The thumbnail, "" if it couldn't be downloaded
+                @image: RenderableType -> The thumbnail, WAITING (its empty space) if it couldn't be downloaded
         """
         if postId in self.posts:  # o may have changed the order meanwhile
             self.thumbs[postId] = image
@@ -541,7 +592,8 @@ class PostFeed(PyRedditScreen):
 
     def on_option_list_option_highlighted(self: Self, event: OptionList.OptionHighlighted) -> None:
         """
-            The cursor moved on the posts: on the last one the next page starts downloading; if it stays
+            The cursor moved on the posts: PAGE_AHEAD posts from the end the next page starts downloading (it's there
+            before the cursor reaches the end); if it stays
             PREFETCH_DELAY seconds on a post, that post downloads in the background.
 
             Args:
@@ -549,11 +601,22 @@ class PostFeed(PyRedditScreen):
         """
         if event.option_list is not self.postList:
             return
-        if event.option_index == self.postList.option_count - 1:
+        if event.option_index >= self.postList.option_count - PAGE_AHEAD:
             self._loadMore()
         if self.prefetchTimer is not None:
             self.prefetchTimer.stop()
-        self.prefetchTimer = self.set_timer(PREFETCH_DELAY, partial(self._download, event.option_id))
+        self.prefetchTimer = self.set_timer(PREFETCH_DELAY, partial(self._prefetch, event.option_id))
+
+    def _prefetch(self: Self, postId: str) -> None:
+        """
+            The cursor stayed PREFETCH_DELAY seconds on a post: it downloads in the background, but only if the list is
+            in view (Ctrl+→ moves the cursor and opens the post at once: it would download it a second time).
+
+            Args:
+                @postId: str -> The ID of the post
+        """
+        if self.app.screen is self:
+            self._download(postId)
 
     def on_option_list_option_selected(self: Self, event: OptionList.OptionSelected) -> None:
         """
@@ -565,12 +628,21 @@ class PostFeed(PyRedditScreen):
         """
         if event.option_list is not self.postList:
             return
-        postId: str = event.option_id
+        self._open(event.option_id)
+
+    def _open(self: Self, postId: str) -> None:
+        """
+            Opens a post of the list, at once if it's already downloaded; otherwise when it's downloaded (the loading
+            bar says "post" meanwhile).
+
+            Args:
+                @postId: str -> The ID of the post
+        """
         if self.prefetchTimer is not None:
             self.prefetchTimer.stop()  # it opens now: the prefetch would download it again after
         if postId in self.ready:
             self._wait(None)  # the post Enter was waiting for won't open: this one does
-            self.app.push_screen(PostViewer(self.ready.pop(postId)))
+            self._showPost(self.ready.pop(postId))
         else:
             self._wait(postId)  # it opens when downloaded (see _fetched); Enter on another post changes it
             self._download(postId)
@@ -617,7 +689,8 @@ class PostFeed(PyRedditScreen):
 
     def _fetched(self: Self, postId: str, fetcher: PostFetcher | None, error: Exception | None) -> None:
         """
-            A post finished downloading: it's kept ready and, if Enter is waiting for it, it opens.
+            A post finished downloading: it's kept ready and, if Enter is waiting for it, it opens (not over a window
+            opened meanwhile, o / Ctrl+S...: it stays ready, Enter opens it at once).
 
             Args:
                 @postId: str -> The ID of the post
@@ -634,8 +707,34 @@ class PostFeed(PyRedditScreen):
         self._wait(None)
         if fetcher is None:
             self.notify(f"Could not open the post: {error}", severity="error")
+        elif self.app.screen is self:  # not in the stack only: on top, or it would open over the window
+            self._showPost(self.ready.pop(postId))
+
+    def _showPost(self: Self, fetcher: PostFetcher) -> None:
+        """
+            The screen of a downloaded post, over the list; with STEP_POSTS it can go to the post before / after.
+
+            Args:
+                @fetcher: PostFetcher -> The post
+        """
+        self.app.push_screen(PostViewer(fetcher, self._step if self.STEP_POSTS else None))
+
+    def _step(self: Self, direction: int) -> None:
+        """
+            Ctrl+← / Ctrl+→ in a post (the post has just closed): the cursor goes on the post before / after it and
+            that one opens, as with Enter. Esc from it comes back here, with the cursor on it.
+
+            Args:
+                @direction: int -> -1 the post before, +1 the post after
+        """
+        index: int = (self.postList.highlighted or 0) + direction
+        if index < 0:
+            self.notify("This is the first post")
+        elif index >= self.postList.option_count:  # the next page is still downloading (or there are no more posts)
+            self.notify("The next posts are still loading" if self.more else "There are no more posts")
         else:
-            self.app.push_screen(PostViewer(self.ready.pop(postId)))
+            self.postList.highlighted = index
+            self._open(self.postList.get_option_at_index(index).id)
 
     def check_action(self: Self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """
@@ -773,6 +872,8 @@ class SubredditViewer(PostFeed):
         Binding("m", "mute(False)", "Unmute"),
         Binding("c", "create", "Create post"),
     ]
+
+    STEP_POSTS = True  # Ctrl+← / Ctrl+→ in a post (not in the home)
 
     DEFAULT_CSS: Final[str] = """
     SubredditViewer {
@@ -1031,9 +1132,11 @@ class SubredditViewer(PostFeed):
                 Iterator[Submission] -> The posts from the first, without limit
         """
         if self.searchQuery is None:
-            return getattr(self.subreddit, self.sort)(limit=None, **({"time_filter": self.period} if self.period else {}))
+            return getattr(self.subreddit, self.sort)(limit=None, request_limit=POSTS_PER_PAGE,
+                                                      **({"time_filter": self.period} if self.period else {}))
         # New has no period, Reddit wants one anyway
-        return self.subreddit.search(self.searchQuery, sort=self.sort, time_filter=self.period or "all", limit=None)
+        return self.subreddit.search(self.searchQuery, sort=self.sort, time_filter=self.period or "all", limit=None,
+                                     request_limit=POSTS_PER_PAGE)
 
     def action_join(self: Self, join: bool) -> None:
         """
@@ -1107,7 +1210,7 @@ class SubredditViewer(PostFeed):
         self.app.push_screen(PostCreator(self.subreddit))
 
 
-class SubredditPopup(ModalScreen):
+class SubredditPopup(Popup):
     """
         Ctrl+S: a small window to write the name of a subreddit (italy, r/italy...). Enter checks that it exists and
         opens it; if it can't, the window stays open and says so. Esc closes it.
@@ -1115,15 +1218,8 @@ class SubredditPopup(ModalScreen):
 
     DEFAULT_CSS: Final[str] = """
     SubredditPopup {
-        align: center middle;
-        background: $background 30%;  /* the screen behind: less dark than Textual's 60% */
         Vertical {
             width: 50;
-            height: auto;
-            padding: 0 1;
-            border: round $accent;
-            border-title-align: center;
-            background: $surface;
         }
         #message {
             height: auto;
@@ -1135,7 +1231,6 @@ class SubredditPopup(ModalScreen):
     }
     """
 
-    BINDINGS = [Binding("escape", "app.pop_screen", "Close")]
 
     def compose(self: Self) -> ComposeResult:
         """
@@ -1144,7 +1239,7 @@ class SubredditPopup(ModalScreen):
             Return:
                 ComposeResult -> The widgets
         """
-        with Vertical() as box:
+        with Vertical(classes="box") as box:
             box.border_title = "Open a subreddit"
             yield Input(placeholder="r/name")
             yield Label(id="message")
@@ -1194,16 +1289,21 @@ class SubredditPopup(ModalScreen):
     def _opened(self: Self, subreddit: Subreddit) -> None:
         """
             The subreddit exists: the window closes and the subreddit opens (unless Esc closed the window meanwhile).
+            With another window on top of it (Ctrl+P) it only says so: pop_screen would close that one.
 
             Args:
                 @subreddit: Subreddit -> The subreddit (PRAW), already downloaded: its screen doesn't ask again
         """
-        if self in self.app.screen_stack:
-            self.app.pop_screen()
-            self.app.push_screen(SubredditViewer(subreddit))
+        if self not in self.app.screen_stack:
+            return
+        if self.app.screen is not self:
+            self._message(f"Found r/{subreddit.display_name}: press Enter to open it", False)
+            return
+        self.app.pop_screen()
+        self.app.push_screen(SubredditViewer(subreddit))
 
 
-class SortPopup(ModalScreen[tuple[str, str | None]]):
+class SortPopup(Popup[tuple[str, str | None]]):
     """
         o: a small window with the orders of the list (of the posts: Hot, New, Top, Rising, Controversial; of a
         search: Relevance, New, Top, Comments); the ones with › then ask the period. Enter (or a click) chooses,
@@ -1212,19 +1312,12 @@ class SortPopup(ModalScreen[tuple[str, str | None]]):
 
     DEFAULT_CSS: Final[str] = """
     SortPopup {
-        align: center middle;
-        background: $background 30%;  /* the screen behind: less dark than Textual's 60% */
         OptionList {
             width: 30;
-            height: auto;
-            border: round $accent;
-            border-title-align: center;
-            background: $surface;
         }
     }
     """
 
-    BINDINGS = [Binding("escape", "app.pop_screen", "Close")]
 
     def __init__(self: Self, sorts: dict[str, bool], sort: str, period: str | None) -> None:
         """
@@ -1249,7 +1342,7 @@ class SortPopup(ModalScreen[tuple[str, str | None]]):
                 ComposeResult -> The widgets
         """
         menu: OptionList = OptionList(*(Option(name.title() + ("  ›" if period else ""), id=name)
-                                        for name, period in self.sorts.items()))
+                                        for name, period in self.sorts.items()), classes="box")
         menu.border_title = "Sort"
         yield menu
 
@@ -1280,7 +1373,7 @@ class SortPopup(ModalScreen[tuple[str, str | None]]):
             self.dismiss((event.option_id, None))
 
 
-class SearchPopup(ModalScreen[str]):
+class SearchPopup(Popup[str]):
     """
         /: a small window to search posts (in a subreddit, or from the home in all of Reddit): one field for words
         and Reddit's filters (the lines below recall them). While you write, the list under the field proposes the filters and, after flair:,
@@ -1291,15 +1384,9 @@ class SearchPopup(ModalScreen[str]):
     DEFAULT_CSS: Final[str] = """
     SearchPopup {
         align: center top;  /* it grows downwards: the field stays still when the list appears */
-        background: $background 30%;  /* the screen behind: less dark than Textual's 60% */
         Vertical {
             width: 84;
-            height: auto;
             margin-top: 3;
-            padding: 0 1;
-            border: round $accent;
-            border-title-align: center;
-            background: $surface;
         }
         #suggestions {
             max-height: 8;
@@ -1312,8 +1399,7 @@ class SearchPopup(ModalScreen[str]):
     }
     """
 
-    BINDINGS = [
-        Binding("escape", "app.pop_screen", "Close"),
+    BINDINGS = [  # Esc: Popup
         Binding("tab", "complete", "Complete", show=False),  # Textual: the next field; here the field is the only one
         Binding("down", "move(1)", show=False),
         Binding("up", "move(-1)", show=False),
@@ -1343,7 +1429,7 @@ class SearchPopup(ModalScreen[str]):
             Return:
                 ComposeResult -> The widgets
         """
-        with Vertical() as box:
+        with Vertical(classes="box") as box:
             box.border_title = f"Search in {self.where}"
             yield Input(self.searchQuery, placeholder="Words and filters")
             suggestions: OptionList = OptionList(id="suggestions")
@@ -1440,7 +1526,7 @@ class SearchPopup(ModalScreen[str]):
             self.dismiss(event.value.strip())
 
 
-class PostCreator(ModalScreen):
+class PostCreator(Popup):
     """
         c: the big window to write a post in the subreddit, of every kind: text, link, image, video, gallery, poll;
         title, flair (the ones the subreddit lets you choose), NSFW and spoiler for all of them. The kinds the
@@ -1450,15 +1536,9 @@ class PostCreator(ModalScreen):
 
     DEFAULT_CSS: Final[str] = """
     PostCreator {
-        align: center middle;
-        background: $background 30%;  /* the screen behind: less dark than Textual's 60% */
         #creator {
             width: 90%;
             height: 90%;
-            padding: 0 1;
-            border: round $accent;
-            border-title-align: center;
-            background: $surface;
         }
         TabbedContent {
             height: 1fr;
@@ -1494,7 +1574,6 @@ class PostCreator(ModalScreen):
     }
     """
 
-    BINDINGS = [Binding("escape", "app.pop_screen", "Close")]
 
     def __init__(self: Self, subreddit: Subreddit) -> None:
         """
@@ -1513,7 +1592,7 @@ class PostCreator(ModalScreen):
             Return:
                 ComposeResult -> The widgets
         """
-        with Vertical(id="creator") as box:
+        with Vertical(id="creator", classes="box") as box:
             box.border_title = f"Create a post in r/{self.subreddit.display_name}"
             yield Input(placeholder="Title", max_length=300, id="title")  # Reddit's limit
             with TabbedContent(id="kind"):

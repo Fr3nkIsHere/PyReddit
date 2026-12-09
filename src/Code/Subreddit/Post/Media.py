@@ -27,17 +27,23 @@
 import html
 import os
 import re
+import shutil
+import subprocess
+import time
+from contextlib import suppress
+from pathlib import Path
 from typing import Self, Final
 from urllib.parse import urlparse
 
 import requests
-from PIL import Image
+from PIL import Image, ImageFile
 from textual import work
-from textual.app import ComposeResult
+from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.events import Click
 from textual.widgets import Button, Static
+from textual.worker import get_current_worker
 
 from Widgets.image.ImageViewer import ImageViewer
 from Widgets.video.VideoPlayer import VideoPlayer, SEEK_STEP
@@ -50,6 +56,101 @@ GIPHY_GIF: Final[str] = "https://media.giphy.com/media/{}/giphy.gif"  # la GIF o
 GALLERY: Final[Binding.Group] = Binding.Group("Image", compact=True)  # nel Footer: "←→ Image"
 MOVE: Final[Binding.Group] = Binding.Group("Move", compact=True)      # nel Footer: "←→↑↓ Move"
 SEEK: Final[Binding.Group] = Binding.Group(f"±{SEEK_STEP} s", compact=True)  # nel Footer: "←→ ±5 s"
+SESSION: Final[requests.Session] = requests.Session()  # one for all the downloads: the connections to a server stay open and are reused
+
+ImageFile.LOAD_TRUNCATED_IMAGES = True  # a file cut short (broken upload) shows the part that arrived, like in a browser, instead of an error
+
+
+def saveName(title: str, postId: str, number: int | None, extension: str) -> str:
+    """
+        The name of a saved file: title_ID_PYRDT, with _ in place of the spaces and without the characters a file
+        name can't have (on Windows too); in a gallery the number of the image after the ID.
+
+        Args:
+            @title: str -> The title of the post
+            @postId: str -> Its ID
+            @number: int | None -> Which image of the gallery, from 1 (None: not a gallery)
+            @extension: str -> With the dot (".jpg", ".mp4"...)
+        Return:
+            str -> e.g. "Il_mio_gatto_1abc23_2_PYRDT.jpg"
+    """
+    clean: str = re.sub(r"\s+", "_", title.strip())  # tabs and new lines too
+    clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", clean)
+    clean = clean.encode()[:150].decode(errors="ignore").strip("._")  # titles up to 300 characters: a name has 255 bytes at most
+    return "_".join([clean or "post", postId, *([str(number)] if number else []), "PYRDT"]) + extension
+
+
+def userFolder(kind: str) -> Path:
+    """
+        The folder of the system for pictures or videos (~/Immagini, ~/Video in Italian), as xdg-user-dir says.
+
+        Args:
+            @kind: str -> "PICTURES" or "VIDEOS"
+        Return:
+            Path -> The folder; the home if the system doesn't have it
+    """
+    with suppress(OSError, subprocess.SubprocessError):
+        folder: str = subprocess.run(["xdg-user-dir", kind], capture_output=True, text=True, timeout=2).stdout.strip()
+        if folder and os.path.isdir(folder):
+            return Path(folder)
+    return Path.home()
+
+
+def saveMedia(app: App, source: str, video: bool, target: Path | None) -> None:
+    """
+        The save window was closed: saves there in the background (target None: cancelled). It's a work of the app,
+        not of the post: it goes on after closing the post.
+
+        Args:
+            @app: App -> The app
+            @source: str -> The image in the cache, or the URL of the video
+            @video: bool -> True: a video (ffmpeg downloads it with its audio)
+            @target: Path | None -> Where to save it
+    """
+    if target is None:
+        return
+    if video:
+        app.notify(f"Saving the video in the background: {target.name}")
+    app.run_worker(lambda: _save(app, source, video, target), thread=True, group="save")
+
+
+def _save(app: App, source: str, video: bool, target: Path) -> None:
+    """
+        Thread: copies the image from the cache, or ffmpeg downloads the video and its audio into one .mp4. First in
+        target.part, then it takes the place of target: never half a file. Closing the app stops ffmpeg.
+
+        Args:
+            @app: App -> The app (for the message at the end)
+            @source: str -> The image in the cache, or the URL of the video
+            @video: bool -> True: a video
+            @target: Path -> Where
+    """
+    part: str = f"{target}.part"
+    try:
+        if video:
+            if not shutil.which("ffmpeg"):
+                raise RuntimeError("ffmpeg not found: install it to save videos")
+            ffmpeg = subprocess.Popen(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", source, "-c", "copy", "-f", "mp4", part],
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            worker = get_current_worker()
+            while ffmpeg.poll() is None:
+                if worker.is_cancelled:  # the app is closing
+                    ffmpeg.kill()
+                    ffmpeg.wait()
+                    raise RuntimeError("stopped")
+                time.sleep(0.1)
+            if ffmpeg.returncode:
+                raise RuntimeError((ffmpeg.stderr.read().strip().splitlines() or ["ffmpeg failed"])[-1])
+        else:
+            shutil.copyfile(source, part)
+        os.replace(part, target)
+    except Exception as error:  # network, disk full, no permission...: said, and no .part left
+        with suppress(OSError):
+            os.remove(part)
+        with suppress(Exception):  # the app may be closing
+            app.call_from_thread(app.notify, f"Could not save {target.name}: {error}", severity="error")
+        return
+    app.call_from_thread(app.notify, f"Saved: {target}")
 
 
 def videoSource(data: dict) -> str | None:
@@ -160,12 +261,12 @@ def obtain(url: str, path: str) -> str:
     """
     if _isImage(path):
         return path
-    response: requests.Response = requests.get(url, timeout=20, headers=HEADERS)
+    response: requests.Response = SESSION.get(url, timeout=20, headers=HEADERS)
     response.raise_for_status()
     page: re.Match[str] | None = (OG_IMAGE.search(response.text)
                                   if response.headers.get("Content-Type", "").startswith("text/html") else None)
     if page:  # una pagina: si scarica l'immagine che mostra nelle anteprime (solo https)
-        response = requests.get(html.unescape(page[1]), timeout=20, headers=HEADERS)
+        response = SESSION.get(html.unescape(page[1]), timeout=20, headers=HEADERS)
         response.raise_for_status()
     if not response.headers.get("Content-Type", "").startswith("image/"):
         raise ValueError(f"not an image ({response.headers.get('Content-Type')})")
@@ -248,6 +349,7 @@ class MediaViewer(Vertical):
         self.hidden: bool = hidden
         self.index: int = 0
         self.sensitive: bool = hidden
+        self.shown: str | None = None  # the file of the image on screen (to save it): None while loading, hidden, failed
 
     def compose(self: Self) -> ComposeResult:
         """
@@ -297,6 +399,23 @@ class MediaViewer(Vertical):
             return self.sensitive
         return True
 
+    def saveable(self: Self) -> tuple[str, bool, int | None] | None:
+        """
+            What's on screen, to save it (Shift+S): the image of the gallery shown now or the video. Nothing while it's
+            hidden (NSFW / spoiler), downloading or unavailable.
+
+            Return:
+                tuple[str, bool, int | None] | None -> The image in the cache or the URL of the video, True if it's a
+                                                       video, the number of the image in a gallery (from 1); None
+        """
+        if self.hidden:
+            return None
+        if self.video:  # shown instead of the images, when there is one
+            return self.video, True, None
+        if self.shown is not None:
+            return self.shown, False, self.index + 1 if len(self.urls) > 1 else None
+        return None
+
     def _showCurrent(self: Self) -> None:
         """
             Shows the current media: the NSFW / spoiler message, the video player or the image (downloaded in a thread).
@@ -324,6 +443,7 @@ class MediaViewer(Vertical):
         """
         self.query(ImageViewer).remove()
         self.query(VideoPlayer).remove()
+        self.shown = None
         message: Static = self.query_one(".message", Static)
         message.update(text)
         message.display = True
@@ -331,7 +451,7 @@ class MediaViewer(Vertical):
     @work(thread=True, exclusive=True)
     def _load(self: Self, index: int) -> None:
         """
-            Thread: downloads the image, so the screen opens at once and the image arrives when it's ready.
+            Thread: downloads and decodes the image, so the screen opens at once and the image arrives when it's ready.
 
             Args:
                 @index: int -> Which image of the gallery
@@ -340,10 +460,12 @@ class MediaViewer(Vertical):
         path: str = f"cache/{self.postId}.jpg" if index == 0 else f"cache/{self.postId}_{index}.jpg"
         try:
             path = obtain(self.urls[index], path)
+            with Image.open(path) as file:
+                image: Image.Image = file.copy()  # decoded here, not in the interface: a phone photo takes ~0.1 s
         except Exception as error:  # rete, file che non è un'immagine...: si avvisa e l'app continua
             self.app.call_from_thread(self._failed, index, error)
             return
-        self.app.call_from_thread(self._showImage, index, path)
+        self.app.call_from_thread(self._showImage, index, path, image)
 
     def _current(self: Self, index: int) -> bool:
         """
@@ -367,18 +489,20 @@ class MediaViewer(Vertical):
         if self._current(index):
             self._message(f"Image unavailable: {error}")
 
-    def _showImage(self: Self, index: int, path: str) -> None:
+    def _showImage(self: Self, index: int, path: str, image: Image.Image) -> None:
         """
             The download is over: shows the image (if it's still the current one).
 
             Args:
                 @index: int -> The downloaded image
                 @path: str -> Its file
+                @image: Image.Image -> The image, already decoded
         """
         if self._current(index):
             self.query_one(".message").display = False
             self.query(ImageViewer).remove()
-            self.mount(ImageViewer(path=path))
+            self.mount(ImageViewer(path=path, image=image))
+            self.shown = path
             self.refresh_bindings()  # immagine nuova = zoom al 100%: le frecce tornano a cambiare immagine
 
     def action_step(self: Self, step: int) -> None:

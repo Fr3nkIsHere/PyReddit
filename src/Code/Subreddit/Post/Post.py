@@ -27,34 +27,35 @@
 from praw.reddit import Submission, Redditor, Subreddit
 from praw.models.comment_forest import CommentForest
 from concurrent.futures import ThreadPoolExecutor
-from typing import Self, Final, Iterable
-from os import stat
-from os.path import getsize
+from functools import partial
+from pathlib import Path
+from typing import Callable, Self, Final, Iterable
 from urllib.parse import urlparse
 
-from textual.app import App, ComposeResult, RenderResult
-from textual.strip import Strip
+from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widget import Widget
 from textual.widgets import Static, Markdown, Link, Input, Button
-from textual import log, work
+from textual import work
 from PIL import Image
 from rich.console import Console
 from rich.text import Text
 from textual_image.renderable import TGPImage
 
+from Widgets.SavePopup import SavePopup
 from Widgets.Screen import PyRedditScreen
 from Widgets.image import CellImage
 from Widgets.image.CellImage import kittyCells, kittyCommand, kittySend
 from Widgets.image.ImageViewer import ImageViewer
 from Widgets.video.VideoPlayer import VideoPlayer
 from Code.Subreddit.Post.Comments import CommentViewer, CommentTree
-from Code.Subreddit.Post.Media import MediaViewer, mediaUrls, obtain, videoSource
+from Code.Subreddit.Post.Media import MediaViewer, mediaUrls, obtain, saveMedia, saveName, userFolder, videoSource
 
 
 ZOOM: Final[Binding.Group] = Binding.Group("Zoom", compact=True)  # + and - in the Footer as one entry
 VOLUME: Final[Binding.Group] = Binding.Group("Volume", compact=True)  # on videos + and - are the volume
+STEP: Final[Binding.Group] = Binding.Group("Post", compact=True)  # Ctrl+← and Ctrl+→ in the Footer as one entry
 
 REDDIT_DOMAINS: Final[tuple[str, ...]] = ("reddit.com", "redd.it")  # redd.it covers i. / v. / preview.redd.it
 
@@ -191,17 +192,23 @@ class PostViewer(PyRedditScreen):
         Binding("m", "mute", "Mute"),
         Binding("c", "write", "Comment"),
         Binding("r", "refresh", "Refresh"),
+        Binding("S", "save", "Save", key_display="Shift+S"),
+        Binding("ctrl+left", "step(-1)", "Previous post", key_display="^←", group=STEP),  # in a text box: a word back
+        Binding("ctrl+right", "step(1)", "Next post", key_display="^→", group=STEP),
     ]
     CSS_PATH: Final[str] = "./PostViewer.tcss"
 
-    def __init__(self: Self, fetcher: PostFetcher):
+    def __init__(self: Self, fetcher: PostFetcher, step: Callable[[int], None] | None = None):
         """
             Initialise the post screen.
 
             Args:
                 @fetcher: PostFetcher -> The post's data
+                @step: Callable[[int], None] | None -> Opens the post before (-1) / after (+1) in the list it was
+                                                     opened from (a subreddit); None: Ctrl+← / Ctrl+→ do nothing
         """
         super().__init__()
+        self.step: Callable[[int], None] | None = step
         self.fetcher: PostFetcher  = fetcher
         self.mediaViewer: MediaViewer = MediaViewer(
             self.fetcher.media, self.fetcher.id, hidden=self.fetcher.isNSFW or self.fetcher.isSpoiler,
@@ -282,6 +289,12 @@ class PostViewer(PyRedditScreen):
             return any(player.hasAudio for player in self.query(VideoPlayer)) and not typing
         if action in ("write", "reply"):
             return None if self.fetcher.locked or self.fetcher.archived else True
+        if action == "save":  # what's on screen: disabled while it's hidden (NSFW / spoiler) or still downloading
+            if not (self.fetcher.media or self.fetcher.video):
+                return False
+            return None if self.mediaViewer.saveable() is None else True
+        if action == "step":  # disabled while writing a comment: closing the post would lose it
+            return False if self.step is None else None if self.query_one("#sender").display else True
         return True
 
     def action_back(self: Self) -> None:
@@ -292,6 +305,27 @@ class PostViewer(PyRedditScreen):
             self._closeSender()
         else:
             self.app.pop_screen()
+
+    def action_save(self: Self) -> None:
+        """
+            Shift+S: the window to choose where to save the image (of a gallery, the one shown) or the video; it
+            starts in the folder of the system for pictures / videos, with the name title_ID_PYRDT.
+        """
+        source, video, number = self.mediaViewer.saveable()  # never None here: check_action turns the key off
+        name: str = saveName(self.fetcher.name, self.fetcher.id, number, ".mp4" if video else Path(source).suffix)
+        popup: SavePopup = SavePopup(userFolder("VIDEOS" if video else "PICTURES"), name, "Save video" if video else "Save image")
+        self.app.push_screen(popup, partial(saveMedia, self.app, source, video))
+
+    def action_step(self: Self, direction: int) -> None:
+        """
+            Ctrl+← / Ctrl+→: this post closes and the list opens the one before / after it in its place.
+
+            Args:
+                @direction: int -> -1 the post before, +1 the post after
+        """
+        step: Callable[[int], None] = self.step
+        self.app.pop_screen()
+        step(direction)
 
     def action_fullscreen(self: Self) -> None:
         """
@@ -413,4 +447,17 @@ class PostViewer(PyRedditScreen):
         except Exception as error:  # network, deleted post...: warn and keep the old one
             self.app.call_from_thread(self.notify, f"Could not refresh: {error}", severity="error")
             return
-        self.app.call_from_thread(lambda: self.app.switch_screen(PostViewer(fetcher)))
+        self.app.call_from_thread(self._refreshed, fetcher)
+
+    def _refreshed(self: Self, fetcher: PostFetcher) -> None:
+        """
+            The post downloaded again: a new screen takes the place of this one. Not if another window was opened on
+            top meanwhile (f, Ctrl+S...): switch_screen would replace that one, and the old post would stay below.
+
+            Args:
+                @fetcher: PostFetcher -> The post downloaded again
+        """
+        if self.app.screen is self:
+            self.app.switch_screen(PostViewer(fetcher, self.step))
+        else:
+            self.notify("Not refreshed: another window was opened meanwhile, press r again", severity="warning")

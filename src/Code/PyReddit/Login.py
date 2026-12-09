@@ -24,11 +24,29 @@
 *****************************************************************************************
 """
 
+import os
+import shutil
 from typing import Self, Final
 from praw import Reddit
 from prawcore.exceptions import OAuthException
 from socket import socket, AF_INET, SOCK_STREAM, SOL_SOCKET, SO_REUSEADDR
 from random import randint
+
+
+def forgetToken(path: str = ".env") -> None:
+    """
+        Deletes the line TOKEN= from .env and keeps the others (CLIENT_ID, CLIENT_SECRET...). It writes a copy and
+        then puts it in place of the file: stopped halfway (Ctrl+C, crash), .env stays as it was, never empty.
+
+        Args:
+            @path: str -> The file
+    """
+    with open(path) as file:
+        lines: list[str] = [line for line in file if not line.startswith("TOKEN=")]
+    with open(f"{path}.part", "w") as file:
+        shutil.copymode(path, f"{path}.part")  # before the secrets go in: the same permissions as .env
+        file.writelines(lines)
+    os.replace(f"{path}.part", path)
 
 
 class Login:
@@ -58,13 +76,7 @@ class Login:
             except OAuthException:
                 print("Not a valid Token, re-authenticating...")
 
-                # First of all: Deleting the old Token
-                with open(".env", 'r') as file:
-                    lines: list[str] = file.readlines()
-                with open(".env", 'w') as file:
-                    for line in lines:
-                        if not line.startswith(f"TOKEN="):
-                            file.write(line)
+                forgetToken()  # First of all: Deleting the old Token
 
         #Login Without Token
         self.redditIstance: Reddit = Reddit(

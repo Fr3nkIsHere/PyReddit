@@ -1,6 +1,0 @@
-ImageViewer {
-    width: auto;
-    height: auto;
-    border: round rgb(200,200,200);
-    content-align: center middle;
-}

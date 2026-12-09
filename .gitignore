@@ -7,6 +7,7 @@ __pycache__/
 
 # Segreti (CLIENT_ID, CLIENT_SECRET, TOKEN)
 .env
+.env.part
 
 # Dati di runtime e file personali di test
 cache/

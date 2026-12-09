@@ -24,10 +24,11 @@
 *****************************************************************************************
 """
 
-from typing import Self
+from typing import Final, Self
 
 from textual.app import ComposeResult
-from textual.screen import Screen
+from textual.binding import Binding
+from textual.screen import ModalScreen, Screen
 from textual.widgets import Footer
 
 from Widgets.Header import Header
@@ -53,3 +54,27 @@ class PyRedditScreen(Screen):
         """
         yield Header(show_clock=True, id="Header")
         yield Footer()
+
+
+class Popup[ResultType](ModalScreen[ResultType]):
+    """
+        The base of the small windows over a screen (Clear cache, Open a subreddit, Sort, Search, Create post): in the
+        middle, with the screen behind still visible, darkened less than Textual does. The box is the widget with the
+        class "box" (each window gives it its size): round border with the title in the middle. Esc closes.
+    """
+
+    DEFAULT_CSS: Final[str] = """
+    Popup {
+        align: center middle;
+        background: $background 30%;  /* the screen behind: less dark than Textual's 60% */
+        .box {
+            height: auto;
+            padding: 0 1;
+            border: round $accent;
+            border-title-align: center;
+            background: $surface;
+        }
+    }
+    """
+
+    BINDINGS = [Binding("escape", "app.pop_screen", "Close")]

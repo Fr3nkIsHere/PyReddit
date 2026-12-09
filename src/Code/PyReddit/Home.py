@@ -42,7 +42,7 @@ from textual.widgets.option_list import Option
 
 from Widgets.image.CellImage import CoverImage
 from Code.Subreddit.Post.Comments import NAVIGATE
-from Code.Subreddit.Subreddit import SORTS, PostFeed, SubredditViewer, _image, compactNumber, mutedSubreddits
+from Code.Subreddit.Subreddit import POSTS_PER_PAGE, SORTS, PostFeed, SubredditViewer, _image, compactNumber, mutedSubreddits
 
 
 FEEDS: Final[dict[str, str]] = {"home": "Home", "popular": "Popular", "all": "All"}  # on the left; Home: the posts of your subreddits
@@ -269,7 +269,8 @@ class Home(PostFeed):
                 Iterator[Submission] -> The posts from the first, without limit
         """
         reddit: Reddit = self.app.redditIstance
-        options: dict = {"limit": None, "params": {"sr_detail": True}}  # sr_detail: each post comes with its subreddit's icon
+        options: dict = {"limit": None, "request_limit": POSTS_PER_PAGE,  # one page per request: the first comes sooner
+                         "params": {"sr_detail": True}}  # sr_detail: each post comes with its subreddit's icon
         if self.searchQuery is not None:  # r/all: PRAW doesn't restrict the search to one subreddit
             posts = reddit.subreddit("all").search(self.searchQuery, sort=self.sort, time_filter=self.period or "all", **options)
         else:

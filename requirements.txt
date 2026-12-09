@@ -1,7 +1,9 @@
-textual
-rich
-rich-pixels
-praw
-pillow
-python-dotenv
-textual-image
+# Exact versions: the code uses some private parts of textual and textual-image (see the shortcut: comments)
+textual==8.2.8
+rich==15.0.0
+praw==8.0.3
+prawcore==4.0.0
+pillow==13.0.0
+python-dotenv==1.2.4
+textual-image==0.14.4
+requests==2.34.2

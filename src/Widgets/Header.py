@@ -24,37 +24,29 @@
 *****************************************************************************************
 """
 
-from textual.app import App, ComposeResult
+from typing import Self
+
+from textual.app import ComposeResult
 from textual.widgets import Header
-from textual.widgets._header import HeaderClock, HeaderTitle
-from textual.widget import Reactive
-from textual import log
-from typing import Self, Final
+from textual.widgets._header import HeaderClock, HeaderClockSpace, HeaderTitle
 
 class Header(Header):
     """
-        An Header replacement of the textual.widgets.Header implementation of an Header
+        An Header replacement of the textual.widgets.Header implementation of an Header: without Textual's icon,
+        and a click doesn't make it taller.
     """
 
-    def __init__(self: Self, 
-                show_clock: bool = False,
-                name: str | None = None,
-                id: str | None = None,
-                classes: str | None = None) -> None:
-        """Initialise the header widget.
-
-        Args:
-            @show_clock: ``True`` if the clock should be shown on the right of the header.
-            @name: The name of the header widget.
-            @id: The ID of the header widget in the DOM.
-            @classes: The CSS classes of the header widget.
-        """
-        super().__init__(show_clock=show_clock, name=name, id=id, classes=classes)
-
     def compose(self: Self) -> ComposeResult:
+        """
+            The title in the middle and, on the right, the clock (or its empty space).
+
+            Return:
+                ComposeResult -> The widgets
+        """
         yield HeaderTitle()
         yield HeaderClock() if self._show_clock else HeaderClockSpace()
-        
-    
+
     def _on_click(self: Self) -> None:
-        return
+        """
+            A click does nothing (Textual's Header becomes taller).
+        """

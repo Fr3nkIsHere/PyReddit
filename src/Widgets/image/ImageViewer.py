@@ -26,22 +26,17 @@
 
 
 from typing import Self, Final, Iterator
-from os import stat
-from os.path import getsize
 
-from textual.app import App, ComposeResult, RenderResult
-from textual.strip import Strip
-from textual.widget import Widget, Size
-from textual.events import MouseMove
+from textual.app import App
+from textual.events import MouseScrollDown, MouseScrollUp
 from textual.geometry import Size
 from textual.scroll_view import ScrollView
 from textual.timer import Timer
-from textual import log, work
+from textual import work
 from textual.worker import get_current_worker
 
 from PIL import Image, ImageSequence
-from rich_pixels import Pixels
-from textual_image.renderable import TGPImage
+from textual_image.renderable import HalfcellImage, TGPImage
 
 from Widgets.image import CellImage
 from Widgets.image.CellImage import kittyCells, kittyCommand, kittySend
@@ -50,49 +45,20 @@ from Widgets.image.CellImage import kittyCells, kittyCommand, kittySend
 GIF_FPS: Final[int] = 12  # at most this many GIF frames per second: the faster ones are skipped, the speed stays right
 
 
-class ImageInfo:
-    """
-        A simple Class to save Information about an Image
-    """
-    def __init__(self: Self,
-                 name: str = "name.bmp",
-                 date: float = 0,
-                 type: str = 'bmp',
-                 width: int = 0,
-                 height: int = 0,
-                 size: float = 0,
-                 colors: int = 2,
-                 data: Image = None):
-        """
-            Initialize the Class.
-
-            Args:
-                @name: The File Name
-                @date: The Date of creation expressed in UNIX time
-                @type: Image type
-                @width: Image width
-                @height: Image height
-                @size: Image size (in Byte)
-                @colors: Number of Colors
-                @data: Image data
-        """
-        self.name: str = name
-        self.date: float = date
-        self.type: str = type
-        self.width: int = width
-        self.height: int = height
-        self.size: float = size
-        self.colors: int = colors
-        self.data: Image = data
-
-
 class ImageViewer(ScrollView):
     """
-        This is A Widget to display an image with Textual & Rich Pixels (half cells) or, in kitty, with its real
+        This is A Widget to display an image with Textual in half cells (textual-image) or, in kitty, with its real
         pixels: there the GIFs are animated by kitty itself.
     """
 
-    DEFAULT_CSS: Final[str] = (lambda f: f.read())(open("src/Widgets/image/ImageViewer.tcss"))
+    DEFAULT_CSS: Final[str] = """
+    ImageViewer {
+        width: auto;
+        height: auto;
+        border: round rgb(200,200,200);
+        content-align: center middle;
+    }
+    """
 
     can_focus = False  # the keys arrive from the MediaViewer around it: one Tab stop for the image
 
@@ -103,6 +69,7 @@ class ImageViewer(ScrollView):
 
     def __init__(self: Self, 
                  path: str = "", 
+                 image: Image.Image | None = None,
                  name: str | None = None,
                  id: str | None = None,
                  classes: str | None = None) -> None:
@@ -112,6 +79,7 @@ class ImageViewer(ScrollView):
 
         Args:
             @path: The Image Path needed to be shown.
+            @image: The image already decoded (the download thread does it): without it, it's read from path here.
             @name: The name of the header widget.
             @id: The ID of the header widget in the DOM.
             @classes: The CSS classes of the header widget.
@@ -119,29 +87,25 @@ class ImageViewer(ScrollView):
 
         super().__init__(name=name, id=id, classes=classes)
 
-        # Setting up some varaiables
         self.path: str = path
-
-        self.width: int = 80               # Some Default values
-        self.height: int = 60              #
-        self.mouseX: int | None = 0        #
-        self.mouseY: int | None = 0        #
-
-        self.iwidth: int = self.width           # Image width
-        self.iheight: int = self.height         # Image height
+        self.width: int = 80    # the size when the CSS doesn't give one (in MediaViewer it takes all the room)
+        self.height: int = 60
+        if image is None:  # not given: read here
+            with Image.open(path) as file:
+                image = file.copy()
+        self.image: Image.Image = image         # what is shown: of a GIF, the frame now
+        self.iwidth: int = image.width          # Image width
+        self.iheight: int = image.height        # Image height
         self.zoomLevel: int = 0                 # 0 = 100% (the whole image fits the widget)
-        self.center: tuple[float, float] = (0, 0)   # Center of the visible area, in pixels of the original image
-
-        # Acquire Image info
-        self.imageInfo: ImageInfo = self.acquire()
-
-        self.iheight: int = self.imageInfo.height   # Image height
-        self.iwidth: int = self.imageInfo.width     # Image width
-        self.center = (self.iwidth / 2, self.iheight / 2)
+        self.center: tuple[float, float] = (self.iwidth / 2, self.iheight / 2)  # Center of the visible area, in pixels of the original image
 
         # GIF: the file stays open and the frames are read one at a time while it plays (all of them could be hundreds of MB)
         self.animation: Image.Image | None = Image.open(self.path)
-        if not getattr(self.animation, "is_animated", False):
+        try:
+            animated: bool = getattr(self.animation, "is_animated", False)
+        except Exception:  # broken right after the first frame (file cut or damaged): shown as a still image
+            animated = False
+        if not animated:
             self.animation.close()
             self.animation = None
         self.paused: bool = False
@@ -187,10 +151,10 @@ class ImageViewer(ScrollView):
         while elapsed < 1 / GIF_FPS:
             try:
                 self.animation.seek(self.animation.tell() + 1)
-            except EOFError:
+            except Exception:  # the end, or a broken frame (file cut or damaged): from the first one again, like in a browser
                 self.animation.seek(0)
             elapsed += max(self.animation.info.get("duration", 100), 10) / 1000  # 0 ms in some GIFs: never stop here
-        self.imageInfo.data = self.animation.convert("RGBA")
+        self.image = self.animation.convert("RGBA")
         self.refresh()
         self._schedule(elapsed)
 
@@ -207,96 +171,24 @@ class ImageViewer(ScrollView):
         else:
             self._schedule(0)
 
-        self.virtualSize: Size = Size(self.iwidth, self.iheight)   # Virtual Size
-        
-
-    def resize(self: Self, width: int, height: int) -> None:
-        """
-        Resize the Widget with the appropriate width & height
-
-        Args:
-            @width: The width of the terminal
-            @height: The height of the terminal
-        
-        ! This only resize the widget, doesn't zoom the image. For it there is the _on_scroll() methods
-        +
-        ! In this case it will (for simplicity) based of the position of the Widget for PyReddit (left)
-        """
-        self.width: int = int(width/3 * 2)
-        self.height: int = height - 5
-
-    def _on_mouse_scroll_up(self: Self, event: MouseMove) -> None:
+    def _on_mouse_scroll_up(self: Self, event: MouseScrollUp) -> None:
         """
             Mouse wheel up: zoom in.
 
             Args:
-                @event: MouseMove -> Textual's mouse event
+                @event: MouseScrollUp -> Textual's mouse event
         """
-        
-        log(f"ImageViewer()._on_mouse_scroll_up() >>> Debug! X: {self.mouseX} || Y: {self.mouseY}")
-
         self.zoomBy(1)
 
-    def _on_mouse_scroll_down(self: Self, event: MouseMove) -> None:
+    def _on_mouse_scroll_down(self: Self, event: MouseScrollDown) -> None:
         """
             Mouse wheel down: zoom out.
 
             Args:
-                @event: MouseMove -> Textual's mouse event
+                @event: MouseScrollDown -> Textual's mouse event
         """
-
-        log(f"ImageViewer()._on_mouse_scroll_down() >>> Debug! X: {self.mouseX} || Y: {self.mouseY}")
-
         self.zoomBy(-1)
-    
-    def on_mouse_move(self: Self, event: MouseMove) -> None:
-        """
-            Saves the mouse position relative to the widget.
 
-            Args:
-                @event: MouseMove -> Textual's mouse event
-        """
-        self.mouseX: int = event.x
-        self.mouseY: int = event.y
-        
-    def acquire(self: Self) -> ImageInfo:
-        """
-            Opens the image and reads its info.
-
-            Return:
-                ImageInfo -> Name, date, type, size and pixels of the image
-        """
-
-        try:
-            info: ImageInfo = ImageInfo()
-            modeToBpp: dict[str: int] = {
-                "1": 1,
-                "L": 8,
-                "P": 8,
-                "RGB": 24,
-                "RGBA": 32,
-                "CMYK": 32,
-                "YCbCr": 24,
-                "LAB": 24,
-                "HSV": 24,
-                "I": 32,
-                "F": 32
-            }
-            with Image.open(self.path) as image:
-                info.name: str = self.path
-                info.date: float = stat(info.name).st_atime
-                info.type: str = self.path.split('.')[-1]
-                info.width: int = image.width
-                info.height: int = image.height
-                info.size: int = getsize(self.path)
-                info.colors: int = modeToBpp.get(image.mode, 24)
-                info.data: bytes = image.copy()
-
-            return info
-
-        except IOError:
-            return None
-        
     def get_content_width(self: Self, container: Size, viewport: Size) -> int:
         """
             The width Textual gives to the widget.
@@ -363,7 +255,7 @@ class ImageViewer(ScrollView):
                 tuple[float, float, float, float, float] -> Center x, center y, width, height and the scale
                                                             from original pixels to widget pixels
         """
-        # Rich Pixels draws half cells: every terminal cell is 1 pixel wide and 2 pixels tall; kitty its real pixels,
+        # Half cells: every terminal cell is 1 pixel wide and 2 pixels tall; kitty its real pixels,
         # in at most KITTY_MAX_CELLS cells per side (as far as it can number them)
         cell = CellImage.get_cell_size() if CellImage.KITTY else Size(1, 2)
         most: float = CellImage.KITTY_MAX_CELLS if CellImage.KITTY else float("inf")
@@ -375,13 +267,13 @@ class ImageViewer(ScrollView):
         y: float = min(max(self.center[1], height / 2), self.iheight - height / 2)
         return x, y, width, height, scale
 
-    def render(self: Self) -> Pixels | TGPImage | str:
+    def render(self: Self) -> HalfcellImage | TGPImage | str:
         """
             Draws the visible area of the image, resized to fit the widget. In kitty the cells where kitty shows it:
             the image itself is sent by _sendKitty, in a thread, when the visible area, the size or the zoom change.
 
             Return:
-                Pixels | TGPImage | str -> The image ("" while the widget has no size; in kitty until it's sent)
+                HalfcellImage | TGPImage | str -> The image ("" while the widget has no size; in kitty until it's sent)
         """
         if not self.size.width or not self.size.height:  # not laid out yet
             return ""
@@ -395,8 +287,10 @@ class ImageViewer(ScrollView):
                 self._sendKitty(self.app, self.kittyKey, box, (max(1, round(width * factor)), max(1, round(height * factor))),
                                 max(1, round(width * scale / cell.width)), max(1, round(height * scale / cell.height)))
             return self.kittyCells
-        area: Image = self.imageInfo.data.crop(box)
-        return Pixels.from_image(area, resize=(max(1, int(width * scale)), max(1, int(height * scale))))
+        cols, rows = max(1, int(width * scale)), max(1, int(height * scale) + 1) // 2  # a cell: 2 pixels, one above the other
+        area: Image.Image = self.image.crop(box).resize((cols, rows * 2), Image.Resampling.NEAREST).convert("RGBA")  # small first: then cheap
+        behind: Image.Image = Image.new("RGBA", area.size, (*self.background_colors[1].rgb, 255))
+        return HalfcellImage(Image.alpha_composite(behind, area), width=cols, height=rows)  # half cells can't be transparent: what's behind shows
 
     def _frames(self: Self, box: tuple[int, int, int, int], size: tuple[int, int]) -> Iterator[tuple[Image.Image, int]]:
         """
@@ -411,18 +305,22 @@ class ImageViewer(ScrollView):
                 Iterator[tuple[Image.Image, int]] -> The frames and their duration
         """
         if not self.animation:
-            yield self.imageInfo.data.crop(box).convert("RGBA").resize(size), 0
+            yield self.image.crop(box).convert("RGBA").resize(size), 0
             return
-        with Image.open(self.path) as gif:  # its own copy: a zoom can start another send while this one still reads
-            kept: tuple[Image.Image, int] | None = None
-            for frame in ImageSequence.Iterator(gif):
-                duration: int = max(frame.info.get("duration", 100), 10)  # 0 ms in some GIFs
-                if kept and kept[1] < 1000 / GIF_FPS:
-                    kept = (kept[0], kept[1] + duration)
-                    continue
-                if kept:
-                    yield kept
-                kept = (frame.crop(box).convert("RGBA").resize(size), duration)
+        kept: tuple[Image.Image, int] | None = None
+        try:
+            with Image.open(self.path) as gif:  # its own copy: a zoom can start another send while this one still reads
+                for frame in ImageSequence.Iterator(gif):
+                    duration: int = max(frame.info.get("duration", 100), 10)  # 0 ms in some GIFs
+                    if kept and kept[1] < 1000 / GIF_FPS:
+                        kept = (kept[0], kept[1] + duration)
+                        continue
+                    if kept:
+                        yield kept
+                    kept = (frame.crop(box).convert("RGBA").resize(size), duration)
+        except Exception:  # a broken frame (file cut or damaged), or the cache emptied meanwhile: the GIF ends at the last good one
+            pass
+        if kept:
             yield kept
 
     @work(thread=True, exclusive=True, group="kitty")
